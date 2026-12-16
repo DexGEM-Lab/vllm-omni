@@ -31,6 +31,7 @@ import torch
 from torch import nn
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.models.pi05.config import SUPPORTED_DTYPE_NAMES, Pi05Config
 from vllm_omni.diffusion.models.pi05.modeling_pi05 import Pi05ForActionPrediction
@@ -122,6 +123,8 @@ class Pi05Pipeline(nn.Module):
 
     Registered as ``"Pi05Pipeline"`` in the diffusion registry.
     """
+
+    supports_request_cancellation = True
 
     def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
         super().__init__()
@@ -289,6 +292,7 @@ class Pi05Pipeline(nn.Module):
                 error="Pi05Pipeline.forward requires sampling_params.extra_args['robot_obs'].",
             )
 
+        check_request_cancellation()
         images, image_masks, lang_tokens, lang_masks = self.processor.build_model_inputs(robot_obs)
 
         num_steps = getattr(req.sampling_params, "num_inference_steps", None)
@@ -308,4 +312,5 @@ class Pi05Pipeline(nn.Module):
             generator=req.sampling_params.generator,
         )
 
+        check_request_cancellation()
         return DiffusionOutput(output={"actions": self.processor.build_model_outputs(actions, robot_obs)})

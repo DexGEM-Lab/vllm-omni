@@ -1001,6 +1001,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 request_cancellation_scope(
                     [getattr(req, "cancellation_signal", None) for req in reqs],
                     enabled=getattr(self.pipeline, "supports_request_cancellation", False) is True,
+                    bounded_policy_steps=all(
+                        (req.sampling_params.extra_args or {}).get("policy_stream") is True for req in reqs
+                    ),
                 ),
                 # Batch keys carry whether each request sent its own schedule, so every request in a batch
                 # shares one source and any() equals all(). Only a request's own ranges are checked

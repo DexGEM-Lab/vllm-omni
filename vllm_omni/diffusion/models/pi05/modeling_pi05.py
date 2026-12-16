@@ -42,6 +42,8 @@ from transformers.models.paligemma.modeling_paligemma import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion.cancellation import PolicyDenoisingBoundary, check_request_cancellation
+
 logger = logging.getLogger(__name__)
 
 # ──────────────────────────────────────────────────────────────────────
@@ -702,6 +704,7 @@ class Pi05ForActionPrediction(nn.Module):
 
         Takes no ``state``: π0.5's state rides inside ``lang_tokens``.
         """
+        check_request_cancellation()
         if num_steps is None:
             num_steps = self.num_inference_steps
 
@@ -724,6 +727,7 @@ class Pi05ForActionPrediction(nn.Module):
                     generator=generator,
                 )
 
+        check_request_cancellation()
         # 1. Prefix embeddings + mask building.
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
             images, image_masks, lang_tokens, lang_masks
@@ -732,6 +736,7 @@ class Pi05ForActionPrediction(nn.Module):
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         prefix_att_2d_masks_4d = prepare_attention_masks_4d(prefix_att_2d_masks)
 
+        check_request_cancellation()
         # 2. Forward prefix through PaliGemma LM, producing a list[(k, v)] cache.
         _, past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
@@ -744,7 +749,9 @@ class Pi05ForActionPrediction(nn.Module):
         # 3. Euler-integrated denoising from t=1 down to t=0.
         dt = -1.0 / num_steps
         x_t = noise
+        boundary = PolicyDenoisingBoundary(device)
         for step in range(num_steps):
+            boundary.before_step()
             t = 1.0 + step * dt
             time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
             v_t = self.denoise_step(
@@ -754,6 +761,7 @@ class Pi05ForActionPrediction(nn.Module):
                 timestep=time_tensor,
             )
             x_t = x_t + dt * v_t
+            boundary.after_step()
         return x_t
 
     # ── Weight loading ───────────────────────────────────────────────
