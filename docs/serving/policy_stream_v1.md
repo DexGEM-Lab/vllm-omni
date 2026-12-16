@@ -49,8 +49,10 @@ unique engine ID independently from observation/epoch identity. It waits for
 `generate(submitted=...)` before aborting and captures the internal stage IDs
 before frontend cleanup. `policy_request_retired` waits the exact stage dispatch
 tasks, including pre-admission preprocessing, then executes a worker/device
-barrier serialized by the diffusion busy loop. Iterator completion alone is not
-retirement. Timeout or cancellation-send failure fails the connection closed;
+barrier serialized by the diffusion busy loop. Single-stage serving defaults to
+`InlineStageDiffusionClient`; `StageDiffusionProc` is the subprocess alternative.
+Both handle this RPC at the dispatch-task owner; it must never be forwarded as a
+worker method. Iterator completion alone is not retirement. Timeout or cancellation-send failure fails the connection closed;
 no replacement is submitted. The writer has a bounded queue and send timeout.
 
 Streaming policy denoising uses a CUDA stream completion event to permit at most
