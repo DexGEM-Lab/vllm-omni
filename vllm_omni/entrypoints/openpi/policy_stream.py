@@ -66,8 +66,8 @@ class PolicyStream:
             while True:
                 message, fence = await self._out.get()
                 try:
-                    if fence is None or (fence.status in (None, "completed")
-                                         and fence.observation.epoch == self.epoch):
+                    if not self.closed and (fence is None or (fence.status in (None, "completed")
+                                         and fence.observation.epoch == self.epoch)):
                         await asyncio.wait_for(self.send(message), self.timeout)
                 finally:
                     self._out.task_done()
@@ -130,9 +130,9 @@ class PolicyStream:
         return result
 
     async def _retire(self, active: Active, task: asyncio.Task) -> Any:
-        if active.abort_at is not None:
-            await active.job.cancel()
         try:
+            if active.abort_at is not None:
+                await active.job.cancel()
             return await task
         finally:
             # An orchestrator terminal can be synthetic; always use the barrier.
@@ -175,6 +175,9 @@ class PolicyStream:
                     status = "error"
                     # A failed cancellation/retirement cannot admit another job.
                     self.failure = exc
+                    if not task.done():
+                        task.cancel()
+                        await asyncio.gather(task, return_exceptions=True)
                 timing = {"queue_wait_ms": (active.started_at - active.observation.queued_at) * 1000,
                           "inference_ms": (time.monotonic() - active.started_at) * 1000,
                           "abort_to_worker_exit_ms": ((time.monotonic() - active.abort_at) * 1000

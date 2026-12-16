@@ -55,6 +55,9 @@ async def finish(job):
 
 
 async def test_dependency_light_import():
+    from importlib.util import find_spec
+    if find_spec("vllm") is not None:
+        pytest.skip("runtime installed; dependency-free import is exercised in the lightweight venv")
     assert "torch" not in sys.modules
     assert "vllm" not in sys.modules
 
@@ -181,4 +184,46 @@ async def test_reject_duplicate_sequences():
     await stream.receive(observe(1))
     with pytest.raises(ValueError):
         await stream.receive(observe(1))
+    await stream.close()
+
+
+async def test_fake_denoiser_polls_at_next_boundary():
+    entered, next_boundary = asyncio.Event(), asyncio.Event()
+    jobs, messages = [], []
+    class Denoiser(FakeJob):
+        def check_cancellation(self):
+            if self.cancelled:
+                raise RuntimeError("cancelled at denoising boundary")
+        async def outputs(self):
+            try:
+                self.check_cancellation()  # before prepare/prefix
+                for step in range(4):
+                    self.check_cancellation()  # before expensive step
+                    entered.set()
+                    await next_boundary.wait()
+                    next_boundary.clear()
+                    self.check_cancellation()  # after scheduler/mask update
+                yield [[self.value]]
+            except RuntimeError:
+                if not self.cancelled:
+                    raise
+                # Model runner translates its cancellation exception to a
+                # terminal aborted output, consumed by the engine adapter.
+                return
+            finally:
+                self.exited.set()
+        async def cancel(self):
+            self.cancelled = True
+    async def send(message):
+        messages.append(message)
+    stream = PolicyStream(lambda obs: Denoiser(obs, jobs), send)
+    await stream.receive(observe(1))
+    await entered.wait()
+    await stream.receive(dict(type="abort", obs_seq=1))
+    await spin(lambda: jobs[0].cancelled)
+    assert not jobs[0].exited.is_set()
+    next_boundary.set()
+    await spin(lambda: any(m["type"] == "done" for m in messages))
+    assert messages[-1]["status"] == "aborted"
+    assert jobs[0].exited.is_set()
     await stream.close()

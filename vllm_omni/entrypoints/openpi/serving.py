@@ -222,8 +222,9 @@ class ServingRealtimeRobotOpenPI:
             raise ValueError("policy_stream_v1 requires single-stage diffusion")
         stage = self.engine_client.stage_configs[0]
         config = getattr(stage, "diffusion_config", None)
+        scheduler = getattr(stage, "scheduler_config", None)
         parallel = getattr(stage, "parallel_config", None)
-        if (getattr(config, "max_num_seqs", 1) != 1
+        if (getattr(scheduler, "max_num_seqs", None) != 1
                 or getattr(parallel, "world_size", 1) != 1):
             raise ValueError("policy_stream_v1 requires max_num_seqs=1 and one worker")
         if getattr(config, "model_class_name", None) not in ("Cosmos3OmniDiffusersPipeline", "Pi05Pipeline"):
@@ -233,7 +234,8 @@ class ServingRealtimeRobotOpenPI:
             raise ValueError("policy_stream_v1 requires batch 1")
         request = self.build_request(obs, session_id=session_id, reset=observation.obs_seq == 0)
         request.sampling_params.extra_args["policy_stream"] = True
-        if request.sampling_params.guidance_scale != 1.0:
+        if (getattr(config, "model_class_name", None) == "Cosmos3OmniDiffusersPipeline"
+                and request.sampling_params.guidance_scale != 1.0):
             raise ValueError("policy_stream_v1 requires guidance_scale=1")
         return EnginePolicyJob(self, request)
 

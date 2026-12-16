@@ -266,7 +266,7 @@ class RobotRealtimeConnection:
 
     async def handle_connection(self) -> None:
         """Main loop for OpenPI-compatible policy serving."""
-        offered = self.websocket.scope.get("subprotocols", [])
+        offered = getattr(self.websocket, "scope", {}).get("subprotocols", [])
         if ("policy_stream_v1" in offered
                 and self.serving.policy_server_config.values.get("policy_stream") is True):
             await self._handle_stream_connection()
