@@ -1487,6 +1487,12 @@ class DiffusionWorker:
             raise TimeoutError("Diffusion KV prefetch did not finish before pause")
         current_omni_platform.synchronize()
 
+    def policy_request_metrics(self, request_ids, timeout: float | None = None):
+        """Retirement-barrier result: CUDA stream interval for each request."""
+        self.synchronize_device(timeout=timeout)
+        timings = getattr(self.model_runner, "_policy_gpu_timings", {})
+        return {rid: timings.pop(rid) for rid in request_ids if rid in timings}
+
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         from vllm_omni.platforms import current_omni_platform
 

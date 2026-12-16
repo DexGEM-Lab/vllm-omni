@@ -189,6 +189,7 @@ class PolicyStream:
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
                 timing = {
+                    "worker_gpu_ms": getattr(active.job, "worker_gpu_ms", None),
                     "queue_wait_ms": (active.started_at - active.observation.queued_at) * 1000,
                     "inference_ms": (time.monotonic() - active.started_at) * 1000,
                     "abort_to_worker_exit_ms": (

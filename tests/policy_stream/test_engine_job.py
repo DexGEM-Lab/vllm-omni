@@ -114,8 +114,8 @@ async def test_runtime_stage_rpc_waits_dispatch_before_device_barrier(transport)
         assert not barrier.done() and calls == []
         exited.set()
         await barrier
-        assert calls[0][0] == "synchronize_device"
-        assert calls[0][2] == ()
+        assert calls[0][0] == "policy_request_metrics"
+        assert calls[0][2] == (["internal-id"],)
     finally:
         exited.set()
         await dispatch

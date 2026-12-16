@@ -11,6 +11,7 @@ class EnginePolicyJob:
         self.submitted = asyncio.get_running_loop().create_future()
         self.terminal = asyncio.Event()
         self.internal_ids = []
+        self.worker_gpu_ms = None
 
     def _capture_internal_ids(self):
         self.internal_ids = [
@@ -28,6 +29,7 @@ class EnginePolicyJob:
                 sampling_params_list=[self.request.sampling_params],
                 submitted=self.submitted,
             ):
+                self._capture_internal_ids()
                 multimodal = getattr(output, "multimodal_output", None) or {}
                 if multimodal.get("actions") is not None:
                     result = output
@@ -55,6 +57,17 @@ class EnginePolicyJob:
         # Wait for the exact stage task, including input preparation/admission,
         # then a busy-loop worker/device barrier. Frontend terminals can be
         # synthetic and an executor-only barrier could overtake preprocessing.
-        await self.serving.engine_client._engine_core_rpc(
+        results = await self.serving.engine_client._engine_core_rpc(
             "policy_request_retired", stage_ids=[0], args=(self.internal_ids,), timeout=10.0
         )
+
+        def collect(value):
+            if isinstance(value, (list, tuple)):
+                return [item for child in value for item in collect(child)]
+            if isinstance(value, dict):
+                return [value[rid] for rid in self.internal_ids if rid in value]
+            return []
+
+        values = collect(results)
+        if values:
+            self.worker_gpu_ms = max(values)

@@ -1014,6 +1014,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     from_request=any(req.sampling_params.attention_schedule is not None for req in reqs),
                 ),
             ):
+                measure_policy_gpu = (
+                    len(reqs) == 1
+                    and torch.cuda.is_available()
+                    and (reqs[0].sampling_params.extra_args or {}).get("policy_stream") is True
+                )
+                gpu_start = torch.cuda.Event(enable_timing=True) if measure_policy_gpu else None
+                gpu_end = torch.cuda.Event(enable_timing=True) if measure_policy_gpu else None
+                if gpu_start is not None:
+                    gpu_start.record()
                 with record_function(record_name):
                     try:
                         check_request_cancellation()
@@ -1036,6 +1045,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             [req.request_id for req in reqs],
                         )
                         outputs = [DiffusionOutput(aborted=True, abort_message=str(exc)) for _ in reqs]
+                if gpu_start is not None:
+                    gpu_end.record()
+                    gpu_end.synchronize()
+                    timings = getattr(self, "_policy_gpu_timings", None)
+                    if timings is None:
+                        self._policy_gpu_timings = timings = {}
+                    timings[reqs[0].request_id] = float(gpu_start.elapsed_time(gpu_end))
+                    while len(timings) > 32:
+                        timings.pop(next(iter(timings)))
                 with record_function("prepare_output_for_transport"):
                     outputs = [
                         self._prepare_output_for_transport(output, req.sampling_params)

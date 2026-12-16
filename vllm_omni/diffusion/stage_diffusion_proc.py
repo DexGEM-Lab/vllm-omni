@@ -263,7 +263,7 @@ class StageDiffusionProc:
             from vllm_omni.diffusion.cancellation import wait_request_tasks
 
             await wait_request_tasks(self._active_tasks or {}, args[0], timeout)
-            method, args, kwargs = "synchronize_device", (), {"timeout": timeout}
+            method, args, kwargs = "policy_request_metrics", args, {"timeout": timeout}
         if method in ("weight_sharing_quiesce", "weight_sharing_drain"):
             if method == "weight_sharing_quiesce":
                 self._sharing_quiesced = True
