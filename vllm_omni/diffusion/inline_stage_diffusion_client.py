@@ -243,6 +243,11 @@ class InlineStageDiffusionClient(StageClientBase):
         args: tuple[Any, ...] = (),
         kwargs: dict[str, Any] | None = None,
     ) -> Any:
+        if method == "policy_request_retired":
+            from vllm_omni.diffusion.cancellation import wait_request_tasks
+
+            await wait_request_tasks(self._tasks, args[0], timeout)
+            method, args, kwargs = "synchronize_device", (), {"timeout": timeout}
         # Playback only updates condition-protected host state. A worker RPC
         # may occupy the single executor thread for a whole GPU chunk.
         if method in ("update_streaming_playback", "track_streaming_interaction", "release_streaming_output"):

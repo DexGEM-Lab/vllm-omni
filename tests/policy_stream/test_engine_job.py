@@ -86,3 +86,37 @@ async def test_retirement_timeout_does_not_cancel_stage_dispatch():
     assert not dispatch.cancelled() and not dispatch.done()
     exited.set()
     await dispatch
+
+
+@pytest.mark.parametrize("transport", ["inline", "subprocess"])
+async def test_runtime_stage_rpc_waits_dispatch_before_device_barrier(transport):
+    pytest.importorskip("vllm")
+    from concurrent.futures import ThreadPoolExecutor
+
+    if transport == "inline":
+        from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
+
+        cls, method, tasks_attr = InlineStageDiffusionClient, "collective_rpc_async", "_tasks"
+    else:
+        from vllm_omni.diffusion.stage_diffusion_proc import StageDiffusionProc
+
+        cls, method, tasks_attr = StageDiffusionProc, "_handle_collective_rpc", "_active_tasks"
+    client = cls.__new__(cls)
+    calls = []
+    exited = asyncio.Event()
+    dispatch = asyncio.create_task(exited.wait())
+    setattr(client, tasks_attr, {"internal-id": dispatch})
+    client._engine = SimpleNamespace(collective_rpc=lambda *args: calls.append(args))
+    client._executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        barrier = asyncio.create_task(getattr(client, method)("policy_request_retired", 1, (["internal-id"],), {}))
+        await asyncio.sleep(0)
+        assert not barrier.done() and calls == []
+        exited.set()
+        await barrier
+        assert calls[0][0] == "synchronize_device"
+        assert calls[0][2] == ()
+    finally:
+        exited.set()
+        await dispatch
+        client._executor.shutdown()
