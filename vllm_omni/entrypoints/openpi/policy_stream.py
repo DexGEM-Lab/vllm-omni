@@ -4,12 +4,15 @@
 The adapter's ``retire`` MUST wait for worker/device exit, not merely a frontend
 iterator terminal. No replacement is constructed until that barrier succeeds.
 """
+
 from __future__ import annotations
 
 import asyncio
+import math
 import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Protocol
+from typing import Any, Protocol
 
 PROTOCOL = "policy_stream_v1"
 
@@ -42,8 +45,11 @@ class Active:
 
 
 class PolicyStream:
-    def __init__(self, start: Callable[[Observation], PolicyJob], send, *,
-                 timeout: float = 10.0, writer_limit: int = 32) -> None:
+    def __init__(
+        self, start: Callable[[Observation], PolicyJob], send, *, timeout: float = 10.0, writer_limit: int = 32
+    ) -> None:
+        if writer_limit < 1 or timeout <= 0:
+            raise ValueError("writer_limit and timeout must be positive")
         self.start, self.send, self.timeout = start, send, timeout
         self.epoch = 0
         self.last_seq = -1
@@ -66,8 +72,9 @@ class PolicyStream:
             while True:
                 message, fence = await self._out.get()
                 try:
-                    if not self.closed and (fence is None or (fence.status in (None, "completed")
-                                         and fence.observation.epoch == self.epoch)):
+                    if not self.closed and (
+                        fence is None or (fence.status in (None, "completed") and fence.observation.epoch == self.epoch)
+                    ):
                         await asyncio.wait_for(self.send(message), self.timeout)
                 finally:
                     self._out.task_done()
@@ -97,7 +104,7 @@ class PolicyStream:
             if not isinstance(message.get("obs"), dict):
                 raise ValueError("obs must be a map")
             step, age = message.get("capture_step"), message.get("capture_age_ticks")
-            if type(step) is not int or step < 0 or not isinstance(age, (int, float)) or age < 0:
+            if type(step) is not int or step < 0 or type(age) not in (int, float) or not math.isfinite(age) or age < 0:
                 raise ValueError("capture_step/age must be nonnegative")
             if type(message.get("urgent", False)) is not bool:
                 raise ValueError("urgent must be boolean")
@@ -114,6 +121,8 @@ class PolicyStream:
             if self.active is not None and self.active.observation.obs_seq == seq:
                 self._invalidate("aborted")
         elif kind == "reset":
+            if len(self._reset_acks) >= self._out.maxsize:
+                raise ValueError("too many unacknowledged resets")
             self.epoch += 1
             self.last_seq = -1
             self.pending = None
@@ -153,8 +162,9 @@ class PolicyStream:
                     obs, self.pending = self.pending, None
                     job = self.start(obs)
                     active = self.active = Active(obs, job, time.monotonic())
-                    self._emit({"type": "accepted", "request_id": job.request_id,
-                                "epoch": obs.epoch, "obs_seq": obs.obs_seq})
+                    self._emit(
+                        {"type": "accepted", "request_id": job.request_id, "epoch": obs.epoch, "obs_seq": obs.obs_seq}
+                    )
                     task = asyncio.create_task(self._consume(active))
                 active = self.active
                 if not task.done() and active.status is None:
@@ -178,10 +188,15 @@ class PolicyStream:
                     if not task.done():
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
-                timing = {"queue_wait_ms": (active.started_at - active.observation.queued_at) * 1000,
-                          "inference_ms": (time.monotonic() - active.started_at) * 1000,
-                          "abort_to_worker_exit_ms": ((time.monotonic() - active.abort_at) * 1000
-                                                       if active.abort_at is not None and status != "error" else None)}
+                timing = {
+                    "queue_wait_ms": (active.started_at - active.observation.queued_at) * 1000,
+                    "inference_ms": (time.monotonic() - active.started_at) * 1000,
+                    "abort_to_worker_exit_ms": (
+                        (time.monotonic() - active.abort_at) * 1000
+                        if active.abort_at is not None and status != "error"
+                        else None
+                    ),
+                }
                 active.status = status
                 obs = active.observation
                 identity = {"request_id": active.job.request_id, "epoch": obs.epoch, "obs_seq": obs.obs_seq}
@@ -189,9 +204,17 @@ class PolicyStream:
                     if result is None:
                         status = active.status = "error"
                     else:
-                        self._emit({"type": "actions", **identity, "capture_step": obs.capture_step,
-                                    "capture_age_ticks": obs.capture_age_ticks, "actions": result,
-                                    "timing": timing}, active)
+                        self._emit(
+                            {
+                                "type": "actions",
+                                **identity,
+                                "capture_step": obs.capture_step,
+                                "capture_age_ticks": obs.capture_age_ticks,
+                                "actions": result,
+                                "timing": timing,
+                            },
+                            active,
+                        )
                 self._emit({"type": "done", **identity, "status": status, "timing": timing})
                 self.active = None
                 task = None

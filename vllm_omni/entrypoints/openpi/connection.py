@@ -258,6 +258,8 @@ class RobotRealtimeConnection:
             pass
         finally:
             await stream.close()
+            if stream.failure is not None:
+                logger.error("policy_stream_v1 closed after failure: %r", stream.failure)
             self.serving.drop_session(session_id)
             try:
                 await self.websocket.close(code=1011 if stream.failure else 1000)

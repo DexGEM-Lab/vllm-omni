@@ -1,6 +1,7 @@
 import multiprocessing
 from multiprocessing.shared_memory import SharedMemory
 
+
 def read_flag(name, pipe):
     flag = SharedMemory(name=name)
     pipe.send(int(flag.buf[0]))

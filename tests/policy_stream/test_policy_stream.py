@@ -37,14 +37,15 @@ async def spin(predicate):
 
 
 def observe(seq, **kwargs):
-    return dict(type="observe", epoch=0, obs_seq=seq, capture_step=seq,
-                capture_age_ticks=0, obs={}, **kwargs)
+    return dict(type="observe", epoch=0, obs_seq=seq, capture_step=seq, capture_age_ticks=0, obs={}, **kwargs)
 
 
 def setup(**kwargs):
     jobs, messages = [], []
+
     async def send(message):
         messages.append(message)
+
     stream = PolicyStream(lambda obs: FakeJob(obs, jobs), send, **kwargs)
     return stream, jobs, messages
 
@@ -56,6 +57,7 @@ async def finish(job):
 
 async def test_dependency_light_import():
     from importlib.util import find_spec
+
     if find_spec("vllm") is not None:
         pytest.skip("runtime installed; dependency-free import is exercised in the lightweight venv")
     assert "torch" not in sys.modules
@@ -84,7 +86,7 @@ async def test_urgent_waits_for_worker_exit_and_fences_late_output():
         await spin(lambda: len(jobs) == 1)
         await stream.receive(observe(2, urgent=True))
         await spin(lambda: jobs[0].cancelled)
-        await asyncio.sleep(.005)
+        await asyncio.sleep(0.005)
         assert len(jobs) == 1  # iterator ended, but worker has not retired
         jobs[0].exited.set()
         await spin(lambda: len(jobs) == 2)
@@ -168,7 +170,7 @@ async def test_disconnect_cleans_up_without_reply():
 
 
 async def test_retirement_timeout_fails_closed():
-    stream, jobs, messages = setup(timeout=.02)
+    stream, jobs, messages = setup(timeout=0.02)
     await stream.receive(observe(1))
     await spin(lambda: len(jobs) == 1)
     await stream.receive(observe(2, urgent=True))
@@ -190,10 +192,12 @@ async def test_reject_duplicate_sequences():
 async def test_fake_denoiser_polls_at_next_boundary():
     entered, next_boundary = asyncio.Event(), asyncio.Event()
     jobs, messages = [], []
+
     class Denoiser(FakeJob):
         def check_cancellation(self):
             if self.cancelled:
                 raise RuntimeError("cancelled at denoising boundary")
+
         async def outputs(self):
             try:
                 self.check_cancellation()  # before prepare/prefix
@@ -212,10 +216,13 @@ async def test_fake_denoiser_polls_at_next_boundary():
                 return
             finally:
                 self.exited.set()
+
         async def cancel(self):
             self.cancelled = True
+
     async def send(message):
         messages.append(message)
+
     stream = PolicyStream(lambda obs: Denoiser(obs, jobs), send)
     await stream.receive(observe(1))
     await entered.wait()
@@ -226,4 +233,57 @@ async def test_fake_denoiser_polls_at_next_boundary():
     await spin(lambda: any(m["type"] == "done" for m in messages))
     assert messages[-1]["status"] == "aborted"
     assert jobs[0].exited.is_set()
+    await stream.close()
+
+
+async def test_reset_fences_actions_already_waiting_in_writer():
+    jobs, messages = [], []
+    blocked, release_writer = asyncio.Event(), asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "accepted":
+            blocked.set()
+            await release_writer.wait()
+        messages.append(message)
+
+    stream = PolicyStream(lambda obs: FakeJob(obs, jobs), send)
+    try:
+        await stream.receive(observe(1))
+        await blocked.wait()
+        await finish(jobs[0])
+        await spin(lambda: stream.active is None)
+        await stream.receive(dict(type="reset"))
+        release_writer.set()
+        await spin(lambda: any(m["type"] == "reset" for m in messages))
+        assert not any(m["type"] == "actions" for m in messages)
+        assert sum(m["type"] == "done" for m in messages) == 1
+    finally:
+        release_writer.set()
+        await stream.close()
+
+
+async def test_bounded_writer_overflow_fails_closed_without_replacement():
+    jobs = []
+    blocked = asyncio.Event()
+
+    async def send(message):
+        blocked.set()
+        await asyncio.Event().wait()
+
+    stream = PolicyStream(lambda obs: FakeJob(obs, jobs), send, writer_limit=1)
+    await stream.receive(observe(1))
+    await blocked.wait()
+    await stream.receive(observe(2))
+    await finish(jobs[0])
+    await spin(lambda: stream.closed)
+    assert isinstance(stream.failure, asyncio.QueueFull)
+    assert len(jobs) == 1
+    await stream.close()
+
+
+@pytest.mark.parametrize("age", [float("nan"), float("inf"), -1, True])
+async def test_reject_invalid_capture_age(age):
+    stream, jobs, messages = setup()
+    with pytest.raises(ValueError):
+        await stream.receive({**observe(1), "capture_age_ticks": age})
     await stream.close()

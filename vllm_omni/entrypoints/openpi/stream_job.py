@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """AsyncOmni adapter; intentionally separate from the dependency-free reducer."""
+
 import asyncio
 
 
@@ -12,9 +13,11 @@ class EnginePolicyJob:
         self.internal_ids = []
 
     def _capture_internal_ids(self):
-        self.internal_ids = [state.request_id
-                             for state in self.serving.engine_client.request_states.values()
-                             if state.external_request_id == self.request_id]
+        self.internal_ids = [
+            state.request_id
+            for state in self.serving.engine_client.request_states.values()
+            if state.external_request_id == self.request_id
+        ]
 
     async def outputs(self):
         result = None

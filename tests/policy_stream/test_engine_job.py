@@ -13,7 +13,9 @@ async def test_abort_waits_for_submission_then_explicit_worker_barrier():
     calls = []
 
     class Engine:
-        request_states = {"internal-id": SimpleNamespace(request_id="internal-id", external_request_id="unique-engine-id")}
+        request_states = {
+            "internal-id": SimpleNamespace(request_id="internal-id", external_request_id="unique-engine-id")
+        }
 
         async def generate(self, *, submitted, **kwargs):
             await submitted_gate.wait()
@@ -30,11 +32,15 @@ async def test_abort_waits_for_submission_then_explicit_worker_barrier():
             calls.append(("barrier", method))
             await worker_exit.wait()
 
-    serving = SimpleNamespace(engine_client=Engine(), _extract_actions=lambda result: result.multimodal_output["actions"])
+    serving = SimpleNamespace(
+        engine_client=Engine(), _extract_actions=lambda result: result.multimodal_output["actions"]
+    )
     request = SimpleNamespace(request_id="unique-engine-id", prompt="x", sampling_params=object())
     job = EnginePolicyJob(serving, request)
+
     async def consume():
         return [value async for value in job.outputs()]
+
     run = asyncio.create_task(consume())
     cancel = asyncio.create_task(job.cancel())
     await asyncio.sleep(0)
@@ -52,10 +58,13 @@ async def test_abort_waits_for_submission_then_explicit_worker_barrier():
 
 async def test_stage_retirement_cannot_overtake_input_preparation():
     from vllm_omni.diffusion.cancellation import wait_request_tasks
+
     admitted, exited = asyncio.Event(), asyncio.Event()
+
     async def stage_dispatch():
         await admitted.wait()  # inputs not yet in the engine scheduler
         await exited.wait()
+
     dispatch = asyncio.create_task(stage_dispatch())
     barrier = asyncio.create_task(wait_request_tasks({"internal-id": dispatch}, ["internal-id"], 1))
     await asyncio.sleep(0)
@@ -69,10 +78,11 @@ async def test_stage_retirement_cannot_overtake_input_preparation():
 
 async def test_retirement_timeout_does_not_cancel_stage_dispatch():
     from vllm_omni.diffusion.cancellation import wait_request_tasks
+
     exited = asyncio.Event()
     dispatch = asyncio.create_task(exited.wait())
     with pytest.raises(TimeoutError):
-        await wait_request_tasks({"id": dispatch}, ["id"], .001)
+        await wait_request_tasks({"id": dispatch}, ["id"], 0.001)
     assert not dispatch.cancelled() and not dispatch.done()
     exited.set()
     await dispatch
