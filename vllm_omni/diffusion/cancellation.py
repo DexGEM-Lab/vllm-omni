@@ -13,6 +13,7 @@ queue behind ``execute_rpc`` and works across machines.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -21,6 +22,13 @@ from multiprocessing.shared_memory import SharedMemory
 from typing import Protocol
 
 RAY_CANCEL_PREFIX = "raycancel:"
+
+
+async def wait_request_tasks(tasks, request_ids, timeout):
+    """Retire exact stage dispatches before a worker barrier (also pre-admission)."""
+    active = [tasks[rid] for rid in request_ids if rid in tasks]
+    if active:
+        await asyncio.wait_for(asyncio.shield(asyncio.gather(*active)), timeout)
 
 
 class RequestCancellationRegistry:

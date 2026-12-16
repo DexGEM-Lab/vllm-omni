@@ -9,6 +9,12 @@ class EnginePolicyJob:
         self.request_id = request.request_id
         self.submitted = asyncio.get_running_loop().create_future()
         self.terminal = asyncio.Event()
+        self.internal_ids = []
+
+    def _capture_internal_ids(self):
+        self.internal_ids = [state.request_id
+                             for state in self.serving.engine_client.request_states.values()
+                             if state.external_request_id == self.request_id]
 
     async def outputs(self):
         result = None
@@ -34,15 +40,18 @@ class EnginePolicyJob:
             await asyncio.wait((self.submitted, done), return_when=asyncio.FIRST_COMPLETED)
             if self.submitted.done():
                 self.submitted.result()
+                self._capture_internal_ids()
+                if not self.internal_ids and not self.terminal.is_set():
+                    raise RuntimeError("Cannot establish policy request retirement identity")
                 await self.serving.engine_client.abort(self.request_id, timeout=10.0)
         finally:
             done.cancel()
             await asyncio.gather(done, return_exceptions=True)
 
     async def retire(self):
-        # This RPC traverses the stage channel after abort and is executed by
-        # DiffusionEngine's busy loop AFTER execute_batch returns. The worker
-        # additionally drains device work. A frontend terminal is insufficient.
+        # Wait for the exact stage task, including input preparation/admission,
+        # then a busy-loop worker/device barrier. Frontend terminals can be
+        # synthetic and an executor-only barrier could overtake preprocessing.
         await self.serving.engine_client._engine_core_rpc(
-            "synchronize_device", stage_ids=[0], timeout=10.0, kwargs={"timeout": 10.0}
+            "policy_request_retired", stage_ids=[0], args=(self.internal_ids,), timeout=10.0
         )

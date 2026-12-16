@@ -1,9 +1,6 @@
 import multiprocessing
 from multiprocessing.shared_memory import SharedMemory
 
-from vllm_omni.diffusion.cancellation import RequestCancellationRegistry
-
-
 def read_flag(name, pipe):
     flag = SharedMemory(name=name)
     pipe.send(int(flag.buf[0]))
@@ -12,6 +9,8 @@ def read_flag(name, pipe):
 
 
 def test_multiprocess_cancellation_flag_and_retirement():
+    from vllm_omni.diffusion.cancellation import RequestCancellationRegistry
+
     registry = RequestCancellationRegistry()
     name = registry.create("old-request")
     registry.cancel(["old-request"])
