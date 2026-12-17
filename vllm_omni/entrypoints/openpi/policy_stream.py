@@ -33,6 +33,7 @@ class Observation:
     capture_age_ticks: float
     obs: dict
     queued_at: float
+    resume_token: str | None = None
 
 
 @dataclass
@@ -217,6 +218,13 @@ class PolicyStream:
                             active,
                         )
                 self._emit({"type": "done", **identity, "status": status, "timing": timing})
+                if (
+                    status == "superseded"
+                    and self.pending is not None
+                    and self.pending.epoch == obs.epoch
+                    and self.pending.obs.get("prompt") == obs.obs.get("prompt")
+                ):
+                    self.pending.resume_token = getattr(active.job, "continuation_token", None)
                 self.active = None
                 task = None
                 if self.failure is not None:

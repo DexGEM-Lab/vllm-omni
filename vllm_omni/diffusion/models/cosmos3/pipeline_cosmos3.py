@@ -50,7 +50,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, is_pp_missing_pa
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.cancellation import PolicyDenoisingBoundary, check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.parallel_state import (
@@ -87,6 +87,7 @@ from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep impor
     FlowUniPCMultistepScheduler,
 )
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
+from vllm_omni.diffusion.policy_continuation import ActionSnapshot, restore_text_kv, resume, save_text_kv
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.video_decode import decode_path_video_frames, is_video_file_path
@@ -2994,6 +2995,7 @@ class Cosmos3OmniDiffusersPipeline(
         scheduler: Any | None = None,
         session_id: str | None = None,
         generator: torch.Generator | None = None,
+        policy_continuation: dict | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Denoising loop with 3-mode CFG support (parallel, sequential, none).
 
@@ -3339,7 +3341,30 @@ class Cosmos3OmniDiffusersPipeline(
                 # No CFG: a single cond branch per step. Bespoke (state None) keeps
                 # using the transformer-instance cache exactly as before.
                 boundary = PolicyDenoisingBoundary(latents.device) if action_latents is not None else None
-                for step_index, t in enumerate(self.progress_bar(timesteps)):
+                rtc = policy_continuation
+                begin = 0
+                old_clean = None
+                resumed_kv = None
+                if rtc is not None:
+                    snapshot = getattr(self, "_policy_snapshot", None)
+                    self._policy_snapshot = None
+                    handoff = resume(snapshot, rtc, step_scheduler.sigmas, action_latents)
+                    if handoff is not None:
+                        begin, action_latents, old_clean = handoff
+                        if rtc.get("reuse_text_kv"):
+                            resumed_kv = restore_text_kv(snapshot.text_kv, cond_ids, cond_mask, latents)
+                            logger.info("RTC_TEXT_KV request=%s hit=%s", session_id, resumed_kv is not None)
+                        step_scheduler.set_begin_index(begin)  # new solver: bootstrap first order
+                        sigma = float(step_scheduler.sigmas[begin])
+                        # At this sigma start the visual future from a stationary fresh
+                        # observation, not the cancelled trajectory's video prediction.
+                        latents = (1 - sigma) * image_latent + sigma * latents
+                        logger.info("RTC_RESUME request=%s capture=%d shift=%d begin=%d steps=%d", session_id,
+                                    rtc["capture"], rtc["capture"] - snapshot.capture, begin, len(timesteps))
+                    elif rtc["parent"] is not None:
+                        logger.info("RTC_MISS request=%s capture=%d", session_id, rtc["capture"])
+                completed = begin
+                for step_index, t in enumerate(self.progress_bar(timesteps[begin:]), start=begin):
                     if boundary is not None:
                         boundary.before_step()
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
@@ -3347,6 +3372,10 @@ class Cosmos3OmniDiffusersPipeline(
                     timestep = t.unsqueeze(0)
                     self._begin_cache_evaluation(("cond",))
                     self._kv_load_und(kv_state, is_negative=False)
+                    if resumed_kv is not None:
+                        # GEN RoPE and fresh observation latents are still recomputed.
+                        self.transformer.cached_kv = resumed_kv
+                        resumed_kv = None
                     noise_pred = self._predict_noise_via_pp_driver(
                         _cache_context="cond",
                         hidden_states=latents,
@@ -3359,9 +3388,25 @@ class Cosmos3OmniDiffusersPipeline(
                     )
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
+                    if rtc is not None:
+                        x_before, velocity = action_latents, noise_pred[1]
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents))
+                    completed = step_index + 1
                     if boundary is not None:
                         boundary.after_step()
+                if old_clean is not None:
+                    # Same-tick normalized translation change vs the old final velocity's x0 estimate.
+                    delta = action_latents[:, :old_clean.shape[1], :3].detach().float().cpu() - old_clean[:, :, :3]
+                    logger.info("RTC_DELTA request=%s capture=%d overlap=%d xyz_rms=%.4f", session_id, rtc["capture"],
+                                delta.shape[1], delta.square().mean().sqrt().item())
+        except DiffusionRequestAbortedError:
+            if (policy_continuation is not None and not do_cfg and begin < completed < len(timesteps)):
+                self._policy_snapshot = ActionSnapshot.capture_boundary(
+                    rtc, completed, step_scheduler.sigmas, action_latents, x_before, velocity
+                )
+                if rtc.get("reuse_text_kv"):
+                    self._policy_snapshot.text_kv = save_text_kv(self.transformer.cached_kv, cond_ids, cond_mask, latents)
+            raise
         finally:
             # Conditioning is request-local and no longer needed by VAE decode.
             # Dropping session state alone leaves these transformer aliases live.
@@ -4410,6 +4455,15 @@ class Cosmos3OmniDiffusersPipeline(
                 action_fps=float(self._get_sp_param(sp, "action_fps", frame_rate) or frame_rate),
             )
 
+        rtc = (sp.extra_args or {}).get("policy_continuation") if (
+            (sp.extra_args or {}).get("policy_stream") is True and (sp.extra_args or {}).get("libero_openpi_bridge") is True
+        ) else None
+        if rtc and rtc.get("reuse_text_kv") and (
+            getattr(sp, "lora_request", None) or getattr(self.od_config, "lora_path", None)
+            or getattr(self.od_config, "weight_transfer_config", None) or self.transformer.mixed_precision_runtime is not None
+        ):
+            raise ValueError("Exact text KV handoff needs a fixed, unadapted reasoner at constant precision")
+
         def _run_diffusion(start_latents):
             self._set_timesteps(
                 num_inference_steps,
@@ -4438,6 +4492,7 @@ class Cosmos3OmniDiffusersPipeline(
                 scheduler=scheduler,
                 session_id=getattr(req, "request_id", None),
                 generator=generator,
+                policy_continuation=rtc,
             )
 
         if is_t2i and batch_size > 1:

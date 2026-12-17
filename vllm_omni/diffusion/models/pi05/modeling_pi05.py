@@ -43,6 +43,8 @@ from transformers.models.paligemma.modeling_paligemma import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.cancellation import PolicyDenoisingBoundary, check_request_cancellation
+from vllm_omni.diffusion.data import DiffusionRequestAbortedError
+from vllm_omni.diffusion.policy_continuation import ActionSnapshot, resume
 
 logger = logging.getLogger(__name__)
 
@@ -696,6 +698,7 @@ class Pi05ForActionPrediction(nn.Module):
         noise: torch.Tensor | None = None,
         num_steps: int | None = None,
         generator: torch.Generator | list[torch.Generator] | None = None,
+        policy_continuation: dict | None = None,
     ) -> torch.Tensor:
         """Generate an action chunk via iterative flow-matching denoising.
 
@@ -750,18 +753,39 @@ class Pi05ForActionPrediction(nn.Module):
         dt = -1.0 / num_steps
         x_t = noise
         boundary = PolicyDenoisingBoundary(device)
-        for step in range(num_steps):
-            boundary.before_step()
-            t = 1.0 + step * dt
-            time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
-            v_t = self.denoise_step(
-                prefix_pad_masks=prefix_pad_masks,
-                past_key_values=past_key_values,
-                x_t=x_t,
-                timestep=time_tensor,
-            )
-            x_t = x_t + dt * v_t
-            boundary.after_step()
+        rtc = policy_continuation
+        begin = 0
+        if rtc is not None:
+            if self.config.use_relative_actions:
+                raise ValueError("RTC needs state rebasing for relative-action Pi05; not supported")
+            sigmas = torch.linspace(1.0, 0.0, num_steps + 1, device="cpu")
+            snapshot = getattr(self, "_policy_snapshot", None)
+            self._policy_snapshot = None
+            handoff = resume(snapshot, rtc, sigmas, noise)
+            if handoff is not None:
+                begin, x_t, _ = handoff
+                logger.info("RTC_PI05_RESUME capture=%d begin=%d steps=%d", rtc["capture"], begin, num_steps)
+        completed = begin
+        try:
+            for step in range(begin, num_steps):
+                boundary.before_step()
+                t = 1.0 + step * dt
+                time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
+                v_t = self.denoise_step(
+                    prefix_pad_masks=prefix_pad_masks,
+                    past_key_values=past_key_values,
+                    x_t=x_t,
+                    timestep=time_tensor,
+                )
+                if rtc is not None:
+                    x_before = x_t
+                x_t = x_t + dt * v_t
+                completed = step + 1
+                boundary.after_step()
+        except DiffusionRequestAbortedError:
+            if rtc is not None and begin < completed < num_steps:
+                self._policy_snapshot = ActionSnapshot.capture_boundary(rtc, completed, sigmas, x_t, x_before, v_t)
+            raise
         return x_t
 
     # ── Weight loading ───────────────────────────────────────────────

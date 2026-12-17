@@ -310,6 +310,11 @@ class Pi05Pipeline(nn.Module):
             lang_masks=lang_masks,
             num_steps=num_steps,
             generator=req.sampling_params.generator,
+            **(
+                {"policy_continuation": extra_args["policy_continuation"]}
+                if extra_args.get("policy_stream") is True and "policy_continuation" in extra_args
+                else {}
+            ),
         )
 
         check_request_cancellation()
