@@ -244,12 +244,26 @@ class ServingRealtimeRobotOpenPI:
         ratio = (obs.get("sampling_params") or {}).get("warm_start_ratio", 0.0)
         if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
             raise ValueError("warm_start_ratio must be in [0, 1]")
-        reuse_kv = (obs.get("sampling_params") or {}).get("reuse_text_kv", False)
-        if type(reuse_kv) is not bool or (
-            reuse_kv and (not ratio or config.model_class_name != "Cosmos3OmniDiffusersPipeline")
-        ):
-            raise ValueError("reuse_text_kv requires a warm Cosmos3 replacement")
-        if ratio:
+        sampling = obs.get("sampling_params") or {}
+        prefix = sampling.get("committed_actions")
+        anchors = sampling.get("rtc_anchors", 0)
+        nano = config.model_class_name == "Cosmos3OmniDiffusersPipeline"
+        if prefix is not None:
+            if (
+                not nano
+                or not isinstance(prefix, list)
+                or not 1 <= len(prefix) <= 8
+                or any(not isinstance(row, list) or len(row) != 10 for row in prefix)
+                or any(type(v) not in (int, float) or not -32 <= v <= 32 for row in prefix for v in row)
+            ):
+                raise ValueError("Expected 1..8 committed, normalized LIBERO rows of width 10")
+        if type(anchors) is not int or not -1 <= anchors <= 32 or (anchors and not prefix):
+            raise ValueError("rtc_anchors needs committed actions and a valid joint evaluation count")
+        enabled = bool(ratio or prefix)
+        reuse_kv = sampling.get("reuse_text_kv", nano and enabled)
+        if type(reuse_kv) is not bool or (reuse_kv and not nano):
+            raise ValueError("reuse_text_kv requires a Nano policy request")
+        if enabled or reuse_kv:
             from uuid import uuid4
 
             extra = request.sampling_params.extra_args
@@ -266,7 +280,10 @@ class ServingRealtimeRobotOpenPI:
                 "parent": observation.resume_token,
                 "capture": observation.capture_step,
                 "ratio": ratio,
+                "committed": prefix,
+                "anchors": anchors,
                 "reuse_text_kv": reuse_kv,
+                "kv_explicit": "reuse_text_kv" in sampling,
             }
         return job
 

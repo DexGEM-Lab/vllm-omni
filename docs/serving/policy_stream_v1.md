@@ -96,8 +96,8 @@ estimate on CPU, never its solver or video. Only the next
 same-task, same-epoch admission receives its private handoff token, and only
 a recent snapshot (<2 s) at a completed, non-final denoise boundary with
 matching schedule/shape and overlapping ticks is usable. A miss, including
-cancellation during prefill, runs cold. No client provides an old request ID
-or a tensor. Another rollout may evict the single slot, not consume it.
+cancellation during prefill, uses the full noise schedule. No client provides
+an old request ID or latent tensor. Another rollout may evict the single slot, not consume it.
 
 * **Cosmos3 Nano LIBERO** uses the official frame-wise incremental 16×10
   action convention. Shift overlap to the new capture tick. Where progress
@@ -116,13 +116,49 @@ or a tensor. Another rollout may evict the single slot, not consume it.
 
 `worker_gpu_ms` for a superseded request measures its entire interrupted
 forward span, **not** net waste after continuation; the remaining-step count
-and replacement timing must be read alongside it. Defaults are unchanged.
+and replacement timing must be read alongside it.
 
-`obs.sampling_params.reuse_text_kv: true` separately opts in to a Nano-only
-optimization on an eligible warm handoff. It retains the exact *trimmed UND
+`obs.sampling_params.reuse_text_kv` defaults on for eligible Nano RTC handoffs
+and can be disabled explicitly. Set it to true without other RTC knobs for
+the *same* exact-text optimization on a cold replacement. It retains the exact *trimmed UND
 language* K/V (up to 32 MiB, detached contiguous CPU copy) with the one-use
 snapshot. Identical token IDs, mask, geometry, device and dtype are required;
 LoRA, weight transfer and mixed precision are not supported. After a hit the
 new visual conditioning and GEN RoPE still recompute. This is not a long-lived
 session cache or reuse of changing vision/action tokens. Keep it off to measure
 continuation quality independently of conditioning speed.
+
+
+## Committed prefix and suffix-only evaluations (experimental, Nano LIBERO)
+
+A streaming client can send `obs.sampling_params.committed_actions`: 1–8
+finite normalized 10-component LIBERO command rows aligned to `capture_step`.
+They are **already issued**, not the cancelled object's predicted trajectory.
+The executor must honor those exact ticks (including across invalidation) and
+still skip elapsed rows. Use a zero relative pose and preserve the gripper for
+an issued hold, converting via the checkpoint's quantile stats. Never pass
+unnormalized `env.step` commands, commands from another action convention, or
+unissued rows. Neither these rows nor the sampling knobs apply to legacy
+inference. The server caps the absolute normalized input at 32.
+
+At each model evaluation softly project the prefix (`lerp` weight 0.8) onto
+`(1-sigma)*target + sigma*initial_prefix_noise`; project toward the target at
+sigma zero. Uncommitted rows are never guided or copied from an old plan.
+With `warm_start_ratio > 0` and an eligible supersession, the **noise level
+only** is carried: new suffix starts at `sigma * fresh_noise` (zero clean
+prior), video is anchored to the fresh frame as in warm continuation. With
+ratio zero or an ineligible handoff, start from the full schedule.
+
+Optional `rtc_anchors` controls within-request GEN work; default 0 keeps dense
+joint evaluation at every step. `-1` caches only the committed action rows'
+layer K/V after the first full evaluation and excludes those queries and MLP
+rows on subsequent evaluations. A **positive** A computes A evenly spaced
+full joint evaluations and runs only the uncommitted suffix through GEN on
+other steps. Those suffix queries keep their original rotary positions and
+attend to the most recent anchor's visual and committed K/V in addition to
+text. This also holds the visual stack output on compact steps, and is
+**approximate**, not equivalent to full joint attention. Each step still
+performs a real transformer evaluation of the suffix. K/V for these noisy
+tokens is never shared across requests. Scope: single-device B=1 CFG=1,
+fixed precision, no grouped/cache-DiT acceleration. `RTC_PREFIX` logs executed
+full/compact counts and the actual starting index, including cold fallbacks.
