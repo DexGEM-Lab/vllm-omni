@@ -80,3 +80,49 @@ intentionally enables the existing vLLM integration.
 PR2: profile automatic age-based admission, paired policy quality and executor
 hold behavior; exact prefix reuse, RTC and early fragments are independent later
 changes, not capabilities of PR1.
+
+## Opt-in action-latent continuation (experimental)
+
+Set `obs.sampling_params.warm_start_ratio` on **both** the interruptible
+observation and its replacement, e.g. `{"num_inference_steps": 8,
+"warm_start_ratio": 0.75}`. Zero (default) keeps full cold inference. The
+ratio caps the fraction of the original steps that may be skipped; it is
+not a convex average of two final command chunks. `capture_step` must index
+controller ticks in the same units as consecutive action rows. The client
+continues to own already-issued commands and elapsed-row selection.
+
+A superseded job may leave one small detached action tensor and clean
+estimate on CPU, never its solver or video. Only the next
+same-task, same-epoch admission receives its private handoff token, and only
+a recent snapshot (<2 s) at a completed, non-final denoise boundary with
+matching schedule/shape and overlapping ticks is usable. A miss, including
+cancellation during prefill, runs cold. No client provides an old request ID
+or a tensor. Another rollout may evict the single slot, not consume it.
+
+* **Cosmos3 Nano LIBERO** uses the official frame-wise incremental 16×10
+  action convention. Shift overlap to the new capture tick. Where progress
+  exceeds the ratio cap, restore the earlier sigma's flow signal coefficient
+  and noise variance using fresh noise. Uncovered action rows start at
+  `sigma * noise` (zero clean prior); a newly encoded frame anchors a
+  stationary prior for the visual future. Restart a **fresh** Flow-UniPC
+  solver at `set_begin_index(k)` with first-order bootstrap. `RTC_RESUME`,
+  `RTC_MISS`, and `RTC_DELTA` identify hits, fallbacks, and normalized-XYZ
+  deviation from the cancelled clean estimate. This is initialization,
+  **not** hard prefix clamping or soft RTC guidance at every model step.
+* **π0.5** rebuilds its observation/state prefix and resumes the remaining
+  Euler schedule. The staged absolute-action checkpoint is supported;
+  state-relative action checkpoints require rebasing and are rejected. No
+  cross-observation reuse of bidirectional image/text K/V.
+
+`worker_gpu_ms` for a superseded request measures its entire interrupted
+forward span, **not** net waste after continuation; the remaining-step count
+and replacement timing must be read alongside it. Defaults are unchanged.
+
+`obs.sampling_params.reuse_text_kv: true` separately opts in to a Nano-only
+optimization on an eligible warm handoff. It retains the exact *trimmed UND
+language* K/V (up to 32 MiB, detached contiguous CPU copy) with the one-use
+snapshot. Identical token IDs, mask, geometry, device and dtype are required;
+LoRA, weight transfer and mixed precision are not supported. After a hit the
+new visual conditioning and GEN RoPE still recompute. This is not a long-lived
+session cache or reuse of changing vision/action tokens. Keep it off to measure
+continuation quality independently of conditioning speed.

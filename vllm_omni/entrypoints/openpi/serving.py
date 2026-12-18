@@ -267,8 +267,11 @@ class ServingRealtimeRobotOpenPI:
         config = getattr(stage, "diffusion_config", None)
         scheduler = getattr(stage, "scheduler_config", None)
         parallel = getattr(stage, "parallel_config", None)
-        if (getattr(scheduler, "max_num_seqs", None) != 1
-                or getattr(parallel, "world_size", 1) != 1):
+        if (
+            getattr(scheduler, "max_num_seqs", None) != 1
+            or getattr(parallel, "world_size", 1) != 1
+            or getattr(getattr(stage, "runtime_config", None), "num_replicas", 1) != 1
+        ):
             raise ValueError("policy_stream_v1 requires max_num_seqs=1 and one worker")
         if getattr(config, "model_class_name", None) not in ("Cosmos3OmniDiffusersPipeline", "Pi05Pipeline"):
             raise ValueError("policy_stream_v1 requires a cancellation-capable policy model")
@@ -280,7 +283,35 @@ class ServingRealtimeRobotOpenPI:
         if (getattr(config, "model_class_name", None) == "Cosmos3OmniDiffusersPipeline"
                 and request.sampling_params.guidance_scale != 1.0):
             raise ValueError("policy_stream_v1 requires guidance_scale=1")
-        return EnginePolicyJob(self, request)
+        job = EnginePolicyJob(self, request)
+        ratio = (obs.get("sampling_params") or {}).get("warm_start_ratio", 0.0)
+        if type(ratio) not in (int, float) or not 0 <= ratio <= 1:
+            raise ValueError("warm_start_ratio must be in [0, 1]")
+        reuse_kv = (obs.get("sampling_params") or {}).get("reuse_text_kv", False)
+        if type(reuse_kv) is not bool or (
+            reuse_kv and (not ratio or config.model_class_name != "Cosmos3OmniDiffusersPipeline")
+        ):
+            raise ValueError("reuse_text_kv requires a warm Cosmos3 replacement")
+        if ratio:
+            from uuid import uuid4
+
+            extra = request.sampling_params.extra_args
+            if getattr(config, "model_class_name", None) == "Cosmos3OmniDiffusersPipeline" and (
+                extra.get("libero_openpi_bridge") is not True
+                or extra.get("action_mode") != "policy"
+                or extra.get("action_chunk_size") != 16
+                or extra.get("raw_action_dim") != 10
+            ):
+                raise ValueError("continuation requires the single-stage LIBERO Nano policy adapter")
+            job.continuation_token = uuid4().hex
+            extra["policy_continuation"] = {
+                "token": job.continuation_token,
+                "parent": observation.resume_token,
+                "capture": observation.capture_step,
+                "ratio": ratio,
+                "reuse_text_kv": reuse_kv,
+            }
+        return job
 
     def _stage_sampling_params_list(
         self, diffusion_params: OmniDiffusionSamplingParams, num_samples: int = 1

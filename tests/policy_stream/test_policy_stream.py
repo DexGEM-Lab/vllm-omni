@@ -1,4 +1,5 @@
 import asyncio
+import subprocess
 import sys
 
 import pytest
@@ -60,8 +61,17 @@ async def test_dependency_light_import():
 
     if find_spec("vllm") is not None:
         pytest.skip("runtime installed; dependency-free import is exercised in the lightweight venv")
-    assert "torch" not in sys.modules
-    assert "vllm" not in sys.modules
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import vllm_omni.entrypoints.openpi.policy_stream; "
+                "assert 'torch' not in sys.modules and 'vllm' not in sys.modules"
+            ),
+        ],
+        check=True,
+    )
 
 
 async def test_coalescing_and_exactly_one_done():
@@ -287,3 +297,37 @@ async def test_reject_invalid_capture_age(age):
     with pytest.raises(ValueError):
         await stream.receive({**observe(1), "capture_age_ticks": age})
     await stream.close()
+
+
+@pytest.mark.parametrize(
+    "same_prompt,reset,expected", [(True, False, True), (False, False, False), (True, True, False)]
+)
+async def test_snapshot_handoff_is_only_to_same_task_and_epoch(same_prompt, reset, expected):
+    jobs, received = [], []
+
+    def start(obs):
+        received.append(obs.resume_token)
+        job = FakeJob(obs, jobs)
+        job.continuation_token = "private-token"
+        return job
+
+    async def send(_):
+        pass
+
+    stream = PolicyStream(start, send)
+    try:
+        await stream.receive({**observe(1), "obs": {"prompt": "a"}})
+        await spin(lambda: len(jobs) == 1)
+        await stream.receive({**observe(2, urgent=True), "obs": {"prompt": "a" if same_prompt else "b"}})
+        await spin(lambda: jobs[0].cancelled)
+        if reset:
+            await stream.receive({"type": "reset"})
+            await stream.receive({**observe(0), "epoch": 1, "obs": {"prompt": "a"}})
+        jobs[0].exited.set()
+        await spin(lambda: len(jobs) == 2)
+        assert received == [None, "private-token" if expected else None]
+        await finish(jobs[1])
+    finally:
+        for job in jobs:
+            await finish(job)
+        await stream.close()
