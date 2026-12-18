@@ -21,7 +21,11 @@ Architecture:
 # throw in patch if the versions differ.
 from .version import __version__, __version_tuple__  # isort:skip # noqa: F401
 
+from importlib.util import find_spec
+
 try:
+    if find_spec("vllm") is None:
+        raise ModuleNotFoundError("vllm is not installed", name="vllm")
     from . import patch  # noqa: F401
 except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
     if exc.name != "vllm":
@@ -31,6 +35,8 @@ except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
 
 # Register custom configs (AutoConfig, AutoTokenizer) as early as possible.
 try:
+    if find_spec("vllm") is None:
+        raise ModuleNotFoundError("vllm is not installed", name="vllm")
     from vllm_omni.transformers_utils import configs as _configs  # noqa: F401, E402
     from vllm_omni.transformers_utils import parsers as _parsers  # noqa: F401, E402
 except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
@@ -39,7 +45,6 @@ except ModuleNotFoundError as exc:  # pragma: no cover - optional dependency
     # Allow importing vllm_omni without vllm (e.g., documentation builds)
     pass
 
-from .config import OmniModelConfig
 
 # Apply the process-wide default at vllm_omni import; later backend policies
 # take precedence.
@@ -52,6 +57,10 @@ def __getattr__(name: str):
     # import time.  This prevents crashes in lightweight subprocesses
     # (e.g. model-architecture inspection) that lack a CUDA context.
     # See: https://github.com/vllm-project/vllm-omni/issues/1793
+    if name == "OmniModelConfig":
+        from .config import OmniModelConfig
+
+        return OmniModelConfig
     if name == "AsyncOmni":
         from .entrypoints.async_omni import AsyncOmni
 

@@ -101,8 +101,67 @@ class RobotRealtimeConnection:
             raise ValueError("Invalid request payload")
         return obs
 
+    async def _handle_stream_connection(self) -> None:
+        from uuid import uuid4
+
+        from vllm_omni.entrypoints.openpi.policy_stream import PROTOCOL, PolicyStream
+
+        await self.websocket.accept(subprotocol=PROTOCOL)
+        metadata = self.serving.policy_server_config.to_dict()
+        metadata.update(protocol=PROTOCOL, epoch=0)
+        await self.websocket.send_bytes(_pack(metadata))
+        # Offering a WS subprotocol alone is not enough: require explicit
+        # MessagePack handshake too, before interpreting any new endpoints.
+        data = await asyncio.wait_for(self.websocket.receive_bytes(), self._idle_timeout)
+        handshake = self._unpack_request(data)
+        if handshake != {"type": "handshake", "protocol": PROTOCOL}:
+            await self.websocket.close(code=1008, reason="policy_stream_v1 handshake required")
+            return
+        session_id = uuid4().hex
+        stream = PolicyStream(
+            lambda observation: self.serving.start_stream_job(observation, session_id=session_id),
+            lambda message: self.websocket.send_bytes(_pack(message)),
+        )
+        try:
+            while not stream.closed:
+                receive = asyncio.create_task(self.websocket.receive())
+                try:
+                    done, _ = await asyncio.wait(
+                        (receive, stream._coordinator, stream._writer),
+                        timeout=self._idle_timeout, return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if receive not in done:
+                        break
+                    msg = receive.result()
+                finally:
+                    receive.cancel()
+                    await asyncio.gather(receive, return_exceptions=True)
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                if msg.get("bytes"):
+                    try:
+                        await stream.receive(self._unpack_request(msg["bytes"]))
+                    except ValueError as exc:
+                        stream._emit({"type": "error", "message": str(exc)})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await stream.close()
+            if stream.failure is not None:
+                logger.error("policy_stream_v1 closed after failure: %r", stream.failure)
+            self.serving.drop_session(session_id)
+            try:
+                await self.websocket.close(code=1011 if stream.failure else 1000)
+            except Exception:
+                pass
+
     async def handle_connection(self) -> None:
         """Main loop for OpenPI-compatible policy serving."""
+        offered = getattr(self.websocket, "scope", {}).get("subprotocols", [])
+        if ("policy_stream_v1" in offered
+                and self.serving.policy_server_config.values.get("policy_stream") is True):
+            await self._handle_stream_connection()
+            return
         await self.websocket.accept()
         receive: asyncio.Task | None = None
 
@@ -114,6 +173,7 @@ class RobotRealtimeConnection:
                 await self._send_error("Robot sessions require one stage and one worker replica")
                 await self.websocket.close()
                 return
+            metadata.pop("policy_stream", None)
             await self.websocket.send_bytes(_pack(metadata))
 
             receive = asyncio.create_task(self.websocket.receive())

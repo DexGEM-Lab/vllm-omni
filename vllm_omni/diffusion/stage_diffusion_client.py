@@ -495,8 +495,8 @@ class StageDiffusionClient(StageClientBase):
                 ),
                 flags=zmq.NOBLOCK,
             )
-        except zmq.Again:
-            pass
+        except zmq.Again as exc:
+            raise RuntimeError("Diffusion cancellation send failed: control channel is full") from exc
 
     async def submit_interaction_async(
         self,

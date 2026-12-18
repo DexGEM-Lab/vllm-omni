@@ -35,6 +35,7 @@ import torch.nn.functional as F
 from transformers.models.gemma.modeling_gemma import apply_rotary_pos_emb
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion.cancellation import PolicyDenoisingBoundary, check_request_cancellation
 from vllm_omni.diffusion.models.pi.common import attention, backbone, checkpoint, flow_matching, inference_dtype
 
 logger = logging.getLogger(__name__)
@@ -472,6 +473,7 @@ class Pi05ForActionPrediction(nn.Module):
                     generator=generator,
                 )
 
+        check_request_cancellation()
         # 1. Compose the ordered camera and language prefix. The deployed
         # π0.5 layout always retains max_cameras slots; missing cameras occupy
         # their slot with a false image mask. State is already in lang_tokens.
@@ -487,6 +489,7 @@ class Pi05ForActionPrediction(nn.Module):
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         prefix_att_2d_masks_4d = prepare_attention_masks_4d(prefix_att_2d_masks)
 
+        check_request_cancellation()
         # 2. Forward prefix through PaliGemma LM, producing a list[(k, v)] cache.
         _, past_key_values = self.paligemma_with_expert.forward(
             attention_mask=prefix_att_2d_masks_4d,
@@ -498,7 +501,9 @@ class Pi05ForActionPrediction(nn.Module):
 
         # 3. Euler-integrated denoising from t=1 down to t=0.
         x_t = noise
+        boundary = PolicyDenoisingBoundary(device)
         for t, dt in flow_matching.make_euler_schedule(num_steps):
+            boundary.before_step()
             time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
             v_t = self.denoise_step(
                 prefix_pad_masks=prefix_pad_masks,
@@ -507,6 +512,7 @@ class Pi05ForActionPrediction(nn.Module):
                 timestep=time_tensor,
             )
             x_t = flow_matching.euler_step(x_t, v_t, dt)
+            boundary.after_step()
         return x_t
 
     # ── Weight loading ───────────────────────────────────────────────

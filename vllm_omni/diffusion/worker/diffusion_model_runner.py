@@ -1101,6 +1101,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 request_cancellation_scope(
                     [getattr(req, "cancellation_signal", None) for req in reqs],
                     enabled=getattr(self.pipeline, "supports_request_cancellation", False) is True,
+                    bounded_policy_steps=all(
+                        (req.sampling_params.extra_args or {}).get("policy_stream") is True for req in reqs
+                    ),
                 ),
                 # Batch keys carry whether each request sent its own schedule, so every request in a batch
                 # shares one source and any() equals all(). Only a request's own ranges are checked
@@ -1114,6 +1117,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 count_denoise_steps(enabled=summary_enabled) as denoise_steps,
                 track_prompt_embed_cache_stats(prompt_cache_stats),
             ):
+                measure_policy_gpu = (
+                    len(reqs) == 1
+                    and torch.cuda.is_available()
+                    and (reqs[0].sampling_params.extra_args or {}).get("policy_stream") is True
+                )
+                gpu_start = torch.cuda.Event(enable_timing=True) if measure_policy_gpu else None
+                gpu_end = torch.cuda.Event(enable_timing=True) if measure_policy_gpu else None
+                if gpu_start is not None:
+                    gpu_start.record()
                 with record_function(record_name):
                     try:
                         check_request_cancellation()
@@ -1146,6 +1158,15 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         output.num_completed_steps = completed
                         output.num_cached_steps = cached
                         output.execution_runtime = runtime
+                if gpu_start is not None:
+                    gpu_end.record()
+                    gpu_end.synchronize()
+                    timings = getattr(self, "_policy_gpu_timings", None)
+                    if timings is None:
+                        self._policy_gpu_timings = timings = {}
+                    timings[reqs[0].request_id] = float(gpu_start.elapsed_time(gpu_end))
+                    while len(timings) > 32:
+                        timings.pop(next(iter(timings)))
                 with record_function("prepare_output_for_transport"):
                     outputs = [
                         self._prepare_output_for_transport(output, req.sampling_params)

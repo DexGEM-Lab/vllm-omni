@@ -13,6 +13,7 @@ queue behind ``execute_rpc`` and works across machines.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -21,6 +22,13 @@ from multiprocessing.shared_memory import SharedMemory
 from typing import Protocol
 
 RAY_CANCEL_PREFIX = "raycancel:"
+
+
+async def wait_request_tasks(tasks, request_ids, timeout):
+    """Retire exact stage dispatches before a worker barrier (also pre-admission)."""
+    active = [tasks[rid] for rid in request_ids if rid in tasks]
+    if active:
+        await asyncio.wait_for(asyncio.shield(asyncio.gather(*active)), timeout)
 
 
 class RequestCancellationRegistry:
@@ -155,6 +163,32 @@ class _RayLocalCancelSignal:
 _current_signals: ContextVar[tuple[_CancellationFlag | None, ...] | None] = ContextVar(
     "diffusion_request_cancellation", default=None
 )
+_bounded_policy_steps: ContextVar[bool] = ContextVar("bounded_policy_steps", default=False)
+
+
+class PolicyDenoisingBoundary:
+    """At most one enqueued policy step; no device-wide sync on success."""
+
+    def __init__(self, device) -> None:
+        self.device = device
+        self.event = None
+
+    def before_step(self) -> None:
+        if self.event is not None:
+            self.event.synchronize()
+        check_request_cancellation()
+
+    def after_step(self) -> None:
+        if _bounded_policy_steps.get():
+            import torch
+
+            if torch.device(self.device).type == "cuda":
+                if self.event is None:
+                    self.event = torch.cuda.Event()
+                self.event.record(torch.cuda.current_stream(self.device))
+        check_request_cancellation()
+
+
 _ray_cancel_table: ContextVar[dict[str, threading.Event] | None] = ContextVar(
     "diffusion_ray_cancel_table", default=None
 )
@@ -170,7 +204,9 @@ def reset_ray_cancel_table(token) -> None:
 
 
 @contextmanager
-def request_cancellation_scope(signal_names: Sequence[str | None], *, enabled: bool = True) -> Iterator[None]:
+def request_cancellation_scope(
+    signal_names: Sequence[str | None], *, enabled: bool = True, bounded_policy_steps: bool = False
+) -> Iterator[None]:
     """Attach worker readers without taking ownership of the engine's names."""
     signals: list[_CancellationFlag | None] = []
     try:
@@ -191,10 +227,12 @@ def request_cancellation_scope(signal_names: Sequence[str | None], *, enabled: b
         # checkpoint collective and vote "not cancelled". None means only
         # that this execution does not use cooperative cancellation at all.
         token = _current_signals.set(tuple(signals) if enabled else None)
+        step_token = _bounded_policy_steps.set(enabled and bounded_policy_steps)
         try:
             yield
         finally:
             _current_signals.reset(token)
+            _bounded_policy_steps.reset(step_token)
     finally:
         for signal in signals:
             if signal is not None:

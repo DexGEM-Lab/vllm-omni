@@ -52,6 +52,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, is_pp_missing_pa
 from vllm.sequence import IntermediateTensors
 
 from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
+from vllm_omni.diffusion.cancellation import PolicyDenoisingBoundary, check_request_cancellation
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -1291,6 +1292,7 @@ class Cosmos3OmniDiffusersPipeline(
     * **T2V** otherwise (default video generation).
     """
 
+    supports_request_cancellation: ClassVar[bool] = True
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
     attention_schedule_modes: ClassVar[tuple[str, ...]] = ("transfer",)
@@ -3827,7 +3829,10 @@ class Cosmos3OmniDiffusersPipeline(
             else:
                 # No CFG: a single cond branch per step. Bespoke (state None) keeps
                 # using the transformer-instance cache exactly as before.
+                boundary = PolicyDenoisingBoundary(latents.device) if action_latents is not None else None
                 for step_index, t in enumerate(self.progress_bar(timesteps)):
+                    if boundary is not None:
+                        boundary.before_step()
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
                     self._set_mixed_precision_step(step_index, len(timesteps))
                     timestep = t.unsqueeze(0)
@@ -3846,6 +3851,8 @@ class Cosmos3OmniDiffusersPipeline(
                     if kv_state is not None:
                         self._kv_capture_und(kv_state, is_negative=False)
                     _assign_step_out(_step(noise_pred, t, latents, action_latents, sound_latents), t)
+                    if boundary is not None:
+                        boundary.after_step()
         finally:
             # Conditioning is request-local and no longer needed by VAE decode.
             # Dropping session state alone leaves these transformer aliases live.
@@ -4552,6 +4559,7 @@ class Cosmos3OmniDiffusersPipeline(
         self,
         req: DiffusionRequestBatch,
     ) -> DiffusionOutput:
+        check_request_cancellation()
         pipeline_start = time.time()
 
         # --- Parse request ---
@@ -4805,6 +4813,9 @@ class Cosmos3OmniDiffusersPipeline(
             use_system_prompt,
             is_t2i=is_t2i,
         )
+
+        if action_enabled:
+            check_request_cancellation()
 
         # --- Prepare latents (T2I, T2V, or I2V) ---
         # T2I shares _prepare_latents with T2V; the math collapses cleanly
