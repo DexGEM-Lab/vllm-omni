@@ -1,9 +1,10 @@
 # vLLM-Omni (DexGEM Lab OmniDive Fork)
 
-This repository is the **DexGEM Lab fork of [vLLM-Omni](https://github.com/vllm-project/vllm-omni)** (based on upstream commit `b9fcf68`) adding opt-in **System 1 real-time robot policy streaming (`policy_stream_v1`)** for [OmniDive](https://github.com/DexGEM-Lab/OmniDive).
+This repository is the **DexGEM Lab fork of [vLLM-Omni](https://github.com/vllm-project/vllm-omni)** (based on upstream commit `b9fcf68`) adding opt-in **System 1 real-time robot policy streaming (`policy_stream_v1`)** for [OmniDive](https://github.com/DexGEM-Lab/OmniDive) ([project page](https://dex-gem.ai/omnidive/), [mirror](https://dex-gem.com/omnidive/)).
 
 All fork behavior is **disabled by default**; legacy OpenPI WebSocket clients and non-policy serving paths remain bitwise identical to upstream.
 
+- **Project page:** https://dex-gem.ai/omnidive/ (mirror: https://dex-gem.com/omnidive/)
 - **Wire protocol & server guide:** [docs/serving/policy_stream_v1.md](docs/serving/policy_stream_v1.md)
 - **OmniDive architecture & benchmarks:** [OmniDive](https://github.com/DexGEM-Lab/OmniDive) (`docs/DESIGN.md`, `docs/BENCHMARKS.md`)
 - **Upstream vLLM-Omni documentation:** https://docs.vllm.ai/projects/vllm-omni/
