@@ -1114,6 +1114,7 @@ class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
         control_weights: tuple[float, ...] | None = None,
         multiview_layout: Any | None = None,
         attention_layout: int | None = None,
+        rtc_capture: tuple | None = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -1135,6 +1136,9 @@ class Cosmos3CrossAttention(_Cosmos3AttentionProjections):
 
         # Qwen3-style RoPE
         q, k = self.rotary_embedding(q, k, freqs_cos, freqs_sin)
+        if rtc_capture is not None:
+            cache, start, stop = rtc_capture
+            cache.append((torch.cat((k_und, k[:, start:stop]), dim=1), torch.cat((v_und, v[:, start:stop]), dim=1)))
 
         if multiview_layout is not None:
             if control_token_sizes is not None or control_weights is not None:
@@ -1285,6 +1289,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         control_weights: tuple[float, ...] | None = None,
         multiview_layout: Any | None = None,
         attention_layout: int | None = None,
+        rtc_capture: tuple | None = None,
     ) -> torch.Tensor:
         if cached_kv is not None:
             if self.layer_idx is None:
@@ -1304,6 +1309,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             v_und=v_und,
             freqs_cos=freqs_cos,
             freqs_sin=freqs_sin,
+            **({"rtc_capture": rtc_capture} if rtc_capture is not None else {}),
             control_token_sizes=control_token_sizes,
             control_weights=control_weights,
             multiview_layout=multiview_layout,
@@ -2337,6 +2343,13 @@ class Cosmos3VFMTransformer(nn.Module):
         und_kv = _broadcast_und_kv(cached_kv, hidden_gen.shape[0])
         if freqs_gen is None:
             hidden_gen, freqs_gen = self._shard_gen_inputs(hidden_gen)
+        refinement = getattr(self, "_rtc_refinement", None)
+        if refinement is not None:
+            if _is_sp_active() or _pp_parallel_active() or control_token_sizes is not None:
+                raise ValueError("RTC GEN refinement requires a local unsharded policy stack")
+            if len(self.gen_layers) != len(self.cached_kv):
+                raise ValueError("RTC GEN refinement does not support grouped cache wrappers")
+            return refinement.run(hidden_gen, freqs_gen, self.gen_layers, self.cached_kv)
         freqs_cos, freqs_sin = freqs_gen
         layer_kwargs = {
             "control_token_sizes": control_token_sizes,

@@ -94,6 +94,7 @@ from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep impor
 )
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload
 from vllm_omni.diffusion.policy_continuation import ActionSnapshot, restore_text_kv, resume, save_text_kv
+from vllm_omni.diffusion.policy_inpainting import SuffixRefinement, guide_prefix
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.video_decode import decode_path_video_frames, is_video_file_path
@@ -3836,12 +3837,34 @@ class Cosmos3OmniDiffusersPipeline(
                 begin = 0
                 old_clean = None
                 resumed_kv = None
+                target = epsilon = refinement = None
                 if rtc is not None:
                     snapshot = getattr(self, "_policy_snapshot", None)
                     self._policy_snapshot = None
+                    if rtc.get("committed"):
+                        n = len(rtc["committed"])
+                        epsilon = action_latents[:, :n].clone()
+                        target = torch.zeros_like(epsilon)
+                        target[:, :, :raw_action_dim] = target.new_tensor(rtc["committed"])
+                    # A full-schedule prefix run can also reuse exact text without reusing x_t.
+                    if (
+                        (target is not None or not rtc["ratio"])
+                        and rtc.get("reuse_text_kv")
+                        and snapshot is not None
+                        and snapshot.token == rtc["parent"]
+                        and time.monotonic() - snapshot.created <= 2
+                    ):
+                        resumed_kv = restore_text_kv(snapshot.text_kv, cond_ids, cond_mask, latents)
+                        logger.info("RTC_TEXT_KV request=%s hit=%s", session_id, resumed_kv is not None)
                     handoff = resume(snapshot, rtc, step_scheduler.sigmas, action_latents)
                     if handoff is not None:
-                        begin, action_latents, old_clean = handoff
+                        begin, carried, old_clean = handoff
+                        if target is not None:
+                            # Only the trajectory's noise level is reused, NEVER its uncommitted rows.
+                            action_latents = action_latents * float(step_scheduler.sigmas[begin])
+                            old_clean = None
+                        else:
+                            action_latents = carried
                         if rtc.get("reuse_text_kv"):
                             resumed_kv = restore_text_kv(snapshot.text_kv, cond_ids, cond_mask, latents)
                             logger.info("RTC_TEXT_KV request=%s hit=%s", session_id, resumed_kv is not None)
@@ -3860,8 +3883,22 @@ class Cosmos3OmniDiffusersPipeline(
                         )
                     elif rtc["parent"] is not None:
                         logger.info("RTC_MISS request=%s capture=%d", session_id, rtc["capture"])
+                if target is not None and rtc["anchors"]:
+                    if (
+                        getattr(self.od_config, "cache_backend", None) not in (None, "none")
+                        or self.transformer.mixed_precision_runtime is not None
+                    ):
+                        raise ValueError("RTC refinement requires fixed-precision, uncached GEN blocks")
+                    refinement = SuffixRefinement(
+                        target.shape[1], action_latents.shape[1], rtc["anchors"], len(timesteps) - begin
+                    )
+                    self.transformer._rtc_refinement = refinement
                 completed = begin
                 for step_index, t in enumerate(self.progress_bar(timesteps[begin:]), start=begin):
+                    if target is not None:
+                        guide_prefix(action_latents, target, epsilon, float(step_scheduler.sigmas[step_index]))
+                    if refinement is not None:
+                        refinement.index = step_index - begin
                     if boundary is not None:
                         boundary.before_step()
                     self._set_denoise_step_metadata(step_index, timesteps, step_scheduler)
@@ -3891,6 +3928,16 @@ class Cosmos3OmniDiffusersPipeline(
                     completed = step_index + 1
                     if boundary is not None:
                         boundary.after_step()
+                if target is not None:
+                    guide_prefix(action_latents, target, epsilon, 0.0)
+                    logger.info(
+                        "RTC_PREFIX request=%s rows=%d begin=%d full=%d compact=%d",
+                        session_id,
+                        target.shape[1],
+                        begin,
+                        refinement.full if refinement else len(timesteps) - begin,
+                        refinement.compact if refinement else 0,
+                    )
                 if old_clean is not None:
                     # Same-tick normalized translation change vs the old final velocity's x0 estimate.
                     delta = action_latents[:, : old_clean.shape[1], :3].detach().float().cpu() - old_clean[:, :, :3]
@@ -3912,6 +3959,8 @@ class Cosmos3OmniDiffusersPipeline(
                     )
             raise
         finally:
+            if policy_continuation is not None:
+                self.transformer._rtc_refinement = None
             # Conditioning is request-local and no longer needed by VAE decode.
             # Dropping session state alone leaves these transformer aliases live.
             self.transformer.reset_cache()
@@ -5039,7 +5088,9 @@ class Cosmos3OmniDiffusersPipeline(
                 or self.transformer.mixed_precision_runtime is not None
             )
         ):
-            raise ValueError("Exact text KV handoff needs a fixed, unadapted reasoner at constant precision")
+            if rtc.get("kv_explicit"):
+                raise ValueError("Exact text KV handoff needs a fixed, unadapted reasoner at constant precision")
+            rtc = {**rtc, "reuse_text_kv": False}
 
         def _run_diffusion(start_latents):
             if libero_openpi:
