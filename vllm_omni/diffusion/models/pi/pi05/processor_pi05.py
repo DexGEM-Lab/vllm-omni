@@ -27,6 +27,7 @@ Reference:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from typing import Any
 
 import numpy as np
@@ -265,6 +266,8 @@ def build_pi05_prompt(
     task: str,
     normalized_state: np.ndarray,
     state_num_bins: int = DEFAULT_STATE_NUM_BINS,
+    state_format: str = "flat",
+    hand_valid: Any = None,
 ) -> str:
     """Build the π0.5 prompt: instruction + serialized discretized state.
 
@@ -276,9 +279,26 @@ def build_pi05_prompt(
     ``normalized_state`` comes from ``Pi05ForActionPrediction._normalize_state``.
     """
     cleaned_task = (task or "").strip().replace("_", " ").replace("\n", " ")
-    bins = discretize_state(normalized_state, num_bins=state_num_bins)
-    state_str = " ".join(str(int(x)) for x in bins.tolist())
+    if state_format == "bimanual_hands":
+        valid = np.asarray([True, True] if hand_valid is None else hand_valid, dtype=bool)
+        if normalized_state.shape != (86,) or valid.shape != (2,) or not valid.any():
+            raise ValueError("bimanual_hands state_format requires state86 and nonempty hand_valid[2]")
+        parts = []
+        for name, present, values in zip(("Left", "Right"), valid, normalized_state.reshape(2, 43), strict=True):
+            if present:
+                bins = discretize_state(values, num_bins=state_num_bins)
+                text = " ".join(str(int(x)) for x in bins.tolist())
+            else:
+                text = "none"
+            parts.append(f"{name}: {text}")
+        state_str = "; ".join(parts)
+    else:
+        bins = discretize_state(normalized_state, num_bins=state_num_bins)
+        state_str = " ".join(str(int(x)) for x in bins.tolist())
     return f"Task: {cleaned_task}, State: {state_str};\nAction: "
+
+
+_PROMPT_PREFIX_TOKEN_CACHE: dict[tuple[int, str], list[int]] = {}
 
 
 def tokenize_prompt(tokenizer, text: str, max_token_len: int = DEFAULT_MAX_TOKEN_LEN):
@@ -288,6 +308,25 @@ def tokenize_prompt(tokenizer, text: str, max_token_len: int = DEFAULT_MAX_TOKEN
     segment is always ``max_token_len`` tokens regardless of the instruction, so
     only ``attention_mask.sum()`` varies per request.
     """
+    if os.environ.get("GEN2_CACHE_PROMPT_PREFIX", "0") == "1":
+        marker = ", State: Left:"
+        split_at = text.find(marker)
+        if split_at != -1:
+            prefix_end = split_at + len(marker)
+            prefix_text = text[:prefix_end]
+            suffix_text = text[prefix_end:]
+            key = (id(tokenizer), prefix_text)
+            prefix_ids = _PROMPT_PREFIX_TOKEN_CACHE.get(key)
+            if prefix_ids is None:
+                prefix_ids = list(tokenizer(prefix_text, add_special_tokens=True, return_tensors=None)["input_ids"])
+                if len(_PROMPT_PREFIX_TOKEN_CACHE) < 256:
+                    _PROMPT_PREFIX_TOKEN_CACHE[key] = prefix_ids
+            suffix_ids = list(tokenizer(suffix_text, add_special_tokens=False, return_tensors=None)["input_ids"])
+            ids = (prefix_ids + suffix_ids)[:max_token_len]
+            pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else 0
+            pad_len = max_token_len - len(ids)
+            return ids + [pad_id] * pad_len, [1] * len(ids) + [0] * pad_len
+
     return tokenize_fixed_length(tokenizer, text, max_token_len)
 
 
@@ -488,6 +527,8 @@ def _assemble_model_inputs(robot_obs: dict, config, tokenizer, device: torch.dev
         task=robot_obs.get("prompt", "") or "",
         normalized_state=normalized_state,
         state_num_bins=config.state_num_bins,
+        state_format=getattr(config, "state_format", "flat"),
+        hand_valid=robot_obs.get("hand_valid"),
     )
     ids, attn = tokenize_prompt(tokenizer, prompt, config.tokenizer_max_length)
     lang_tokens = torch.tensor([ids], dtype=torch.long, device=device)

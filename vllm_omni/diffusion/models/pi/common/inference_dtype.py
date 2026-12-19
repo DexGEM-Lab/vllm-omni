@@ -27,12 +27,27 @@ def match_module_input_dtype(tensor: torch.Tensor, module: nn.Module) -> torch.T
     return tensor.to(dtype=weight.dtype)
 
 
-def apply_pi_inference_dtype(model: nn.Module, dtype: torch.dtype) -> None:
-    """Apply the shared FP32 or LeRobot-style mixed-BF16 layout.
+def apply_pi_inference_dtype(
+    model: nn.Module,
+    dtype: torch.dtype,
+    *,
+    bf16_siglip: bool = False,
+    bf16_adarms: bool = False,
+) -> None:
+    """Apply the shared FP32 or LeRobot/OpenPI-aligned mixed-BF16 layout.
 
     Pi0 and Pi0.5 both expose their PaliGemma/action-expert pair through
     ``paligemma_with_expert``. In BF16 mode that inner module follows
-    LeRobot's mixed policy; the variant-specific outer projections stay FP32.
+    LeRobot's mixed policy by default; the variant-specific outer projections
+    stay FP32.
+
+    When ``bf16_siglip`` is True (matching OpenPI ``siglip.py``
+    ``dtype_mm='bfloat16'``), keeps ``patch_embedding`` and
+    ``position_embedding`` in FP32 and casts SigLIP encoder layers,
+    ``post_layernorm``, and ``multi_modal_projector`` to BF16.
+    When ``bf16_adarms`` is True (matching OpenPI ``gemma.py`` AdaRMS
+    ``Dense``), casts ``gemma_expert`` AdaRMS ``.dense.`` weights/biases to
+    BF16 while keeping scalar RMSNorm weights in FP32.
     """
     if dtype == torch.float32:
         model.to(dtype=torch.float32)
@@ -42,9 +57,12 @@ def apply_pi_inference_dtype(model: nn.Module, dtype: torch.dtype) -> None:
 
     inner_model = model.paligemma_with_expert
     for name, parameter in inner_model.named_parameters():
-        target_dtype = (
-            torch.float32 if any(selector in name for selector in FLOAT32_IN_BFLOAT16_SELECTORS) else torch.bfloat16
-        )
+        keep_fp32 = any(selector in name for selector in FLOAT32_IN_BFLOAT16_SELECTORS)
+        if bf16_siglip and ("vision_tower" in name or "multi_modal_projector" in name):
+            keep_fp32 = ("patch_embedding" in name) or ("position_embedding" in name)
+        if bf16_adarms and "gemma_expert" in name and ".dense." in name:
+            keep_fp32 = False
+        target_dtype = torch.float32 if keep_fp32 else torch.bfloat16
         parameter.data = parameter.data.to(dtype=target_dtype)
     for buffer in inner_model.buffers():
         if buffer.is_floating_point():

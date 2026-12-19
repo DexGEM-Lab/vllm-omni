@@ -78,3 +78,49 @@ def eager_attention(
         attn_weights = attn_weights + attention_mask[:, :, :, : key_states.shape[-2]]
     attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
     return torch.matmul(attn_weights, value_states)
+
+
+def compute_attention(
+    query_states: torch.Tensor,
+    key_states: torch.Tensor,
+    value_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    num_kv_groups: int,
+    scaling: float,
+    *,
+    sdpa_attn: bool = False,
+    fp32_attn_logits: bool = False,
+) -> torch.Tensor:
+    """Attention primitive supporting OpenPI-aligned SDPA, FP32-logits, or stock eager modes.
+
+    Default (``sdpa_attn=False, fp32_attn_logits=False``) delegates directly to
+    :func:`eager_attention` for bitwise compatibility with upstream Pi models.
+    """
+    if not sdpa_attn and not fp32_attn_logits:
+        return eager_attention(
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            num_kv_groups=num_kv_groups,
+            scaling=scaling,
+        )
+    mask_slice = attention_mask[:, :, :, : key_states.shape[-2]] if attention_mask is not None else None
+    if sdpa_attn:
+        attn_mask = mask_slice.to(query_states.dtype) if mask_slice is not None else None
+        return F.scaled_dot_product_attention(
+            query_states,
+            key_states,
+            value_states,
+            attn_mask=attn_mask,
+            scale=scaling,
+            enable_gqa=(num_kv_groups > 1),
+        )
+    key_states = repeat_kv(key_states, num_kv_groups)
+    value_states = repeat_kv(value_states, num_kv_groups)
+    q_scaled = query_states * scaling
+    attn_weights = torch.matmul(q_scaled.float(), key_states.transpose(2, 3).float())
+    if mask_slice is not None:
+        attn_weights = attn_weights + mask_slice
+    attn_weights = F.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+    return torch.matmul(attn_weights, value_states)

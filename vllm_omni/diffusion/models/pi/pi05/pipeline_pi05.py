@@ -162,7 +162,12 @@ class Pi05Pipeline(nn.Module):
             expected = os.path.join(self.model_dir or "<missing-model-dir>", "model.safetensors")
             raise FileNotFoundError(f"π0.5 serving requires checkpoint weights at {expected}.")
         model = Pi05ForActionPrediction(self.config)
-        inference_dtype.apply_pi_inference_dtype(model, self._torch_dtype)
+        inference_dtype.apply_pi_inference_dtype(
+            model,
+            self._torch_dtype,
+            bf16_siglip=os.environ.get("GEN2_BF16_SIGLIP", "0") == "1",
+            bf16_adarms=os.environ.get("GEN2_BF16_ADARMS", "0") == "1",
+        )
         model.to(device=self._device)
         self._load_checkpoint(model)
         model.eval()
@@ -219,13 +224,32 @@ class Pi05Pipeline(nn.Module):
         check_request_cancellation()
         images, image_masks, lang_tokens, lang_masks = self.processor.build_model_inputs(robot_obs)
 
+        noise = None
+        if robot_obs.get("zero_noise") is True or extra_args.get("zero_noise") is True:
+            noise = torch.zeros(
+                (1, self.config.chunk_size, self.config.max_action_dim),
+                dtype=torch.float32,
+                device=self._device,
+            )
+
+        action_valid = None
+        hand_valid = robot_obs.get("hand_valid")
+        if hand_valid is not None and not all(hand_valid) and self.config.max_action_dim == 56:
+            action_valid = torch.tensor(
+                [[bool(hand_valid[0])] * 28 + [bool(hand_valid[1])] * 28],
+                dtype=torch.bool,
+                device=self._device,
+            )
+
         actions = self.model.sample_actions(
             images=images,
             image_masks=image_masks,
             lang_tokens=lang_tokens,
             lang_masks=lang_masks,
+            noise=noise,
             num_steps=num_steps,
             generator=req.sampling_params.generator,
+            action_valid=action_valid,
             **(
                 {"policy_continuation": extra_args["policy_continuation"]}
                 if extra_args.get("policy_stream") is True and "policy_continuation" in extra_args

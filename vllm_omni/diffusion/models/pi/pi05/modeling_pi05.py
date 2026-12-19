@@ -27,12 +27,12 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 from collections.abc import Iterable
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers.models.gemma.modeling_gemma import apply_rotary_pos_emb
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
 from vllm_omni.diffusion.cancellation import PolicyDenoisingBoundary, check_request_cancellation
@@ -41,6 +41,34 @@ from vllm_omni.diffusion.models.pi.common import attention, backbone, checkpoint
 from vllm_omni.diffusion.policy_continuation import ActionSnapshot, resume
 
 logger = logging.getLogger(__name__)
+_PREFIX_CANCEL_LAYER_STRIDE = backbone.PREFIX_CANCEL_LAYER_STRIDE
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+_GEN2_RUNTIME_FLAGS: dict[str, object] = {
+    "sdpa_attn": _env_flag("GEN2_SDPA_ATTN", False),
+    "fp32_attn_logits": _env_flag("GEN2_FP32_ATTN_LOGITS", False),
+    "fp32_rope": _env_flag("GEN2_FP32_ROPE", False),
+    "bf16_siglip": _env_flag("GEN2_BF16_SIGLIP", False),
+    "bf16_residual": _env_flag("GEN2_BF16_RESIDUAL", False),
+    "batch_siglip": _env_flag("GEN2_BATCH_SIGLIP", False),
+    "compile_mode": os.environ.get("GEN2_COMPILE_MODE", "none").strip().lower(),
+    "profile_timing": _env_flag("GEN2_PROFILE_TIMING", False),
+}
+
+
+def set_gen2_runtime_flags(**kwargs) -> dict[str, object]:
+    for k, v in kwargs.items():
+        if k not in _GEN2_RUNTIME_FLAGS:
+            raise KeyError(f"Unknown Gen-2 runtime flag: {k}")
+        _GEN2_RUNTIME_FLAGS[k] = v
+    return dict(_GEN2_RUNTIME_FLAGS)
 
 # ──────────────────────────────────────────────────────────────────────
 # Constants
@@ -178,21 +206,29 @@ def _compute_layer_suffix_only(
     v_suf = layer.self_attn.v_proj(x).view(hidden_shape).transpose(1, 2)
 
     # RoPE frequencies are shared between PaliGemma and the expert.
-    cos, sin = gemma_expert.model.rotary_emb(v_suf, position_ids)
-    q, k_suf = apply_rotary_pos_emb(q, k_suf, cos, sin, unsqueeze_dim=1)
+    q, k_suf = backbone.apply_rope(
+        q,
+        k_suf,
+        gemma_expert.model.rotary_emb,
+        v_suf,
+        position_ids,
+        fp32_rope=bool(_GEN2_RUNTIME_FLAGS["fp32_rope"]),
+    )
 
     # Concatenate cached prefix K/V (possibly different dtype) with suffix K/V.
     k_prefix, v_prefix = prefix_kv
     k = torch.cat([k_prefix.to(k_suf.dtype), k_suf], dim=2)
     v = torch.cat([v_prefix.to(v_suf.dtype), v_suf], dim=2)
 
-    att = attention.eager_attention(
+    att = attention.compute_attention(
         q,
         k,
         v,
         attention_mask,
         num_kv_groups=layer.self_attn.num_key_value_groups,
         scaling=1.0 / math.sqrt(layer.self_attn.head_dim),
+        sdpa_attn=bool(_GEN2_RUNTIME_FLAGS["sdpa_attn"]),
+        fp32_attn_logits=bool(_GEN2_RUNTIME_FLAGS["fp32_attn_logits"]),
     )
     att = att.transpose(1, 2).reshape(q.shape[0], -1, q.shape[1] * layer.self_attn.head_dim)
 
@@ -257,6 +293,10 @@ class PaliGemmaWithActionExpertPi05(nn.Module):
                 position_ids,
                 self.paligemma,
                 align_module_input=inference_dtype.match_module_input_dtype,
+                sdpa_attn=bool(_GEN2_RUNTIME_FLAGS["sdpa_attn"]),
+                fp32_attn_logits=bool(_GEN2_RUNTIME_FLAGS["fp32_attn_logits"]),
+                fp32_rope=bool(_GEN2_RUNTIME_FLAGS["fp32_rope"]),
+                cancel_layer_stride=_PREFIX_CANCEL_LAYER_STRIDE,
             )
             return [hidden_states, None], (kv_list if use_cache else None)
 
@@ -434,7 +474,87 @@ class Pi05ForActionPrediction(nn.Module):
         suffix_out = suffix_out.to(dtype=self.action_out_proj.weight.dtype)
         return self.action_out_proj(suffix_out)
 
-    # ── Full action generation ───────────────────────────────────────
+    # ── Static-shape compiled core & Full action generation ──────────
+    def _sample_actions_core(
+        self,
+        images_stacked: torch.Tensor,
+        image_masks_stacked: torch.Tensor,
+        lang_tokens: torch.Tensor,
+        lang_masks: torch.Tensor,
+        noise: torch.Tensor,
+        action_valid_mask: torch.Tensor,
+        num_steps: int,
+    ) -> torch.Tensor:
+        """Pure tensor forward (SigLIP + PaliGemma prefix + N-step Euler denoise) for torch.compile."""
+        bsize = lang_tokens.shape[0]
+        device = lang_tokens.device
+        num_views = images_stacked.shape[0] // bsize
+        images = [images_stacked[v * bsize : (v + 1) * bsize] for v in range(num_views)]
+        image_masks = [image_masks_stacked[v] for v in range(num_views)]
+
+        prefix_embs, prefix_pad_masks, prefix_att_masks = backbone.embed_multimodal_prefix(
+            images,
+            image_masks,
+            lang_tokens,
+            lang_masks,
+            paligemma=self.paligemma_with_expert.paligemma,
+            expected_num_views=int(self.config.max_cameras),
+            batch_siglip=bool(_GEN2_RUNTIME_FLAGS["batch_siglip"]),
+            bf16_siglip=bool(_GEN2_RUNTIME_FLAGS["bf16_siglip"]),
+        )
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        prefix_att_2d_masks_4d = prepare_attention_masks_4d(prefix_att_2d_masks)
+
+        _, past_key_values = self.paligemma_with_expert.forward(
+            attention_mask=prefix_att_2d_masks_4d,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=True,
+        )
+
+        x_t = noise
+        for t, dt in flow_matching.make_euler_schedule(num_steps):
+            time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
+            x_in = torch.where(action_valid_mask[:, None, :], x_t, torch.zeros_like(x_t))
+            v_t = self.denoise_step(
+                prefix_pad_masks=prefix_pad_masks,
+                past_key_values=past_key_values,
+                x_t=x_in,
+                timestep=time_tensor,
+            )
+            x_t = flow_matching.euler_step(x_t, v_t, dt)
+        return x_t
+
+    def _get_compiled_core(self, compile_mode: str, num_steps: int):
+        cache = getattr(self, "_compiled_cores", None)
+        if cache is None:
+            cache = {}
+            self._compiled_cores = cache
+        key = (compile_mode, int(num_steps))
+        fn = cache.get(key)
+        if fn is None:
+
+            def _fixed_steps_fn(
+                images_stacked, image_masks_stacked, lang_tokens, lang_masks, noise, action_valid_mask
+            ):
+                return self._sample_actions_core(
+                    images_stacked, image_masks_stacked, lang_tokens, lang_masks, noise, action_valid_mask, num_steps
+                )
+
+            fn = torch.compile(_fixed_steps_fn, mode=compile_mode, dynamic=False)
+            cache[key] = fn
+            logger.info(
+                "Pi05ForActionPrediction: compiled static core with mode=%s num_steps=%d",
+                compile_mode,
+                num_steps,
+            )
+        return fn
+
+    def clear_compiled_cache(self) -> None:
+        self._compiled_cores = {}
+
     @torch.no_grad()
     def sample_actions(
         self,
@@ -446,6 +566,7 @@ class Pi05ForActionPrediction(nn.Module):
         num_steps: int | None = None,
         generator: torch.Generator | list[torch.Generator] | None = None,
         policy_continuation: dict | None = None,
+        action_valid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Generate an action chunk via iterative flow-matching denoising.
 
@@ -476,6 +597,32 @@ class Pi05ForActionPrediction(nn.Module):
                     generator=generator,
                 )
 
+        compile_mode = str(_GEN2_RUNTIME_FLAGS["compile_mode"] or "none")
+        if (
+            compile_mode not in ("", "none", "0", "false")
+            and not _GEN2_RUNTIME_FLAGS["profile_timing"]
+            and policy_continuation is None
+        ):
+            images_stacked = torch.cat(images, dim=0)
+            image_masks_stacked = torch.stack(image_masks, dim=0)
+            av = (
+                action_valid
+                if action_valid is not None
+                else torch.ones((bsize, self.action_dim), dtype=torch.bool, device=device)
+            )
+            compiled = self._get_compiled_core(compile_mode, int(num_steps))
+            if hasattr(torch, "compiler") and hasattr(torch.compiler, "cudagraph_mark_step_begin"):
+                torch.compiler.cudagraph_mark_step_begin()
+            return compiled(images_stacked, image_masks_stacked, lang_tokens, lang_masks, noise, av).clone()
+
+        profile = bool(_GEN2_RUNTIME_FLAGS["profile_timing"]) and device.type == "cuda"
+        if profile:
+            e0 = torch.cuda.Event(enable_timing=True)
+            e1 = torch.cuda.Event(enable_timing=True)
+            e2 = torch.cuda.Event(enable_timing=True)
+            e3 = torch.cuda.Event(enable_timing=True)
+            e0.record()
+
         check_request_cancellation()
         # 1. Compose the ordered camera and language prefix. The deployed
         # π0.5 layout always retains max_cameras slots; missing cameras occupy
@@ -487,10 +634,14 @@ class Pi05ForActionPrediction(nn.Module):
             lang_masks,
             paligemma=self.paligemma_with_expert.paligemma,
             expected_num_views=int(self.config.max_cameras),
+            batch_siglip=bool(_GEN2_RUNTIME_FLAGS["batch_siglip"]),
+            bf16_siglip=bool(_GEN2_RUNTIME_FLAGS["bf16_siglip"]),
         )
         prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
         prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
         prefix_att_2d_masks_4d = prepare_attention_masks_4d(prefix_att_2d_masks)
+        if profile:
+            e1.record()
 
         check_request_cancellation()
         # 2. Forward prefix through PaliGemma LM, producing a list[(k, v)] cache.
@@ -501,6 +652,8 @@ class Pi05ForActionPrediction(nn.Module):
             inputs_embeds=[prefix_embs, None],
             use_cache=True,
         )
+        if profile:
+            e2.record()
 
         # 3. Euler-integrated denoising from t=1 down to t=0.
         x_t = noise
@@ -522,10 +675,11 @@ class Pi05ForActionPrediction(nn.Module):
             for step, (t, dt) in enumerate(flow_matching.make_euler_schedule(num_steps)[begin:], start=begin):
                 boundary.before_step()
                 time_tensor = torch.full((bsize,), t, dtype=torch.float32, device=device)
+                x_in = x_t if action_valid is None else torch.where(action_valid[:, None, :], x_t, torch.zeros_like(x_t))
                 v_t = self.denoise_step(
                     prefix_pad_masks=prefix_pad_masks,
                     past_key_values=past_key_values,
-                    x_t=x_t,
+                    x_t=x_in,
                     timestep=time_tensor,
                 )
                 if rtc is not None:
@@ -537,6 +691,15 @@ class Pi05ForActionPrediction(nn.Module):
             if rtc is not None and begin < completed < num_steps:
                 self._policy_snapshot = ActionSnapshot.capture_boundary(rtc, completed, sigmas, x_t, x_before, v_t)
             raise
+        if profile:
+            e3.record()
+            torch.cuda.synchronize(device)
+            self.last_profile = {
+                "embed_prefix_ms": e0.elapsed_time(e1),
+                "prefix_lm_ms": e1.elapsed_time(e2),
+                "denoise_loop_ms": e2.elapsed_time(e3),
+                "total_gpu_ms": e0.elapsed_time(e3),
+            }
         return x_t
 
     # ── Weight loading ───────────────────────────────────────────────

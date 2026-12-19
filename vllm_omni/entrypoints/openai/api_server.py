@@ -2193,6 +2193,57 @@ async def realtime_robot_openpi(websocket: WebSocket):
     await connection.handle_connection()
 
 
+@router.get("/healthz")
+async def gen2_robot_healthz(request: Request):
+    """In-process Gen-2 ManoVLA /healthz endpoint (active when GEN2_NORM_STATS_PATH is set)."""
+    from vllm_omni.entrypoints.openpi.gen2_act import get_or_create_handler
+
+    handler = get_or_create_handler(request.app.state)
+    if handler is None:
+        return JSONResponse({"status": "disabled", "jit_warmed": False}, status_code=404)
+    out, code = handler.health_dict()
+    return JSONResponse(out, status_code=code)
+
+
+@router.post("/act")
+async def gen2_robot_act(request: Request):
+    """In-process Gen-2 ManoVLA /act endpoint calling ServingRealtimeRobotOpenPI directly."""
+    from vllm_omni.entrypoints.openpi.gen2_act import ActCancelledError, get_or_create_handler
+
+    handler = get_or_create_handler(request.app.state)
+    if handler is None:
+        return JSONResponse({"detail": "In-process Gen-2 /act not enabled"}, status_code=404)
+    out, code = handler.health_dict()
+    if code == 503 or not out["jit_warmed"]:
+        return JSONResponse({"detail": out.get("error") or "Policy not warmed yet"}, status_code=503)
+    try:
+        payload = await request.json()
+        return JSONResponse(await handler.act(payload))
+    except ActCancelledError as exc:
+        return JSONResponse(
+            {"aborted": True, "actions": None, "request_id": exc.request_id, "detail": str(exc)},
+            status_code=499,
+        )
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+    except Exception as exc:
+        return JSONResponse({"detail": f"{type(exc).__name__}: {exc}"}, status_code=503)
+
+
+@router.post("/act/cancel")
+async def gen2_robot_act_cancel(request: Request):
+    """Preempt an in-flight Gen-2 /act denoise request at the next denoising-step boundary."""
+    from vllm_omni.entrypoints.openpi.gen2_act import get_or_create_handler
+
+    handler = get_or_create_handler(request.app.state)
+    if handler is None:
+        return JSONResponse({"detail": "In-process Gen-2 /act not enabled"}, status_code=404)
+    try:
+        return JSONResponse(await handler.cancel_inflight(), status_code=200)
+    except Exception as exc:
+        return JSONResponse({"cancelled": False, "detail": f"{type(exc).__name__}: {exc}"}, status_code=503)
+
+
 async def _reject_multi_api_duplex(websocket: WebSocket) -> bool:
     count = getattr(websocket.app.state, "api_server_count", None)
     if count is None or (type(count) is int and count == 1):
@@ -2337,6 +2388,12 @@ async def health(raw_request: Request) -> JSONResponse:
 
     try:
         await engine_client.check_health()
+        from vllm_omni.entrypoints.openpi.gen2_act import get_or_create_handler
+
+        handler = get_or_create_handler(raw_request.app.state)
+        if handler is not None:
+            out, code = handler.health_dict()
+            return JSONResponse(content=out, status_code=code)
         return JSONResponse(content={"status": "healthy"})
     except EngineDeadError:
         return JSONResponse(

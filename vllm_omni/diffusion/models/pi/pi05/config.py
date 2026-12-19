@@ -129,6 +129,9 @@ class Pi05Config:
     # Bins the normalized state is discretized into before it enters the prompt.
     # Ref: openpi PaliGemmaTokenizer.tokenize().
     state_num_bins: int = 256
+    # State serialization layout in the prompt: "flat" (default OpenPI/LeRobot)
+    # or "bimanual_hands" (Gen-2 ManoVLA "Left: ...; Right: ...").
+    state_format: str = "flat"
 
     # Weight dtype the checkpoint was saved in.
     dtype: str = "float32"
